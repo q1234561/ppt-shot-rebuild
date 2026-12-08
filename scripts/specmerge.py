@@ -20,11 +20,10 @@ import json
 from pathlib import Path
 
 SECTIONS = ("containers", "assets", "elements")
-SCALARS = ("background",)
+SCALARS: tuple[str, ...] = ()
 # 合并 override 时给这两个字段打来源标记（值语义不变，只加元数据）。
 # 其余字段没有"测量"语义，不需要来源。
 SRC_TAGGED_FIELDS = ("size_pt", "weight")
-DEFAULT_DPI = 125.4        # 只在 spec 没写 canvas.dpi 时兜底
 
 
 def load(path: Path | None) -> dict:
@@ -106,12 +105,13 @@ def _dig(visual: dict, dotted: str):
 TOKEN_PREFIX, TOKEN_SUFFIX = "{", "}"
 
 
-def _is_token(v) -> bool:
-    """只认**整串**是 token 的字符串。
+_NON_TOKEN_KEYS = {"text", "id", "name", "src", "review", "locked_reason", "approx_of"}
 
-    不做"字符串里插 token"（`"{size}/2"` 这种）：一混进拼接就没人能静态判断值是多少，
-    裸值闸门也会跟着失效。要算就让人先算好再写。
-    """
+
+def _is_token(v, key: str | None = None) -> bool:
+    """只认**整串**是 token 的字符串，跳过纯文本展示字段以免正文 `{var}` 误触发。"""
+    if key in _NON_TOKEN_KEYS:
+        return False
     return (isinstance(v, str) and len(v) > 2
             and v.startswith(TOKEN_PREFIX) and v.endswith(TOKEN_SUFFIX)
             and TOKEN_PREFIX not in v[1:-1] and TOKEN_SUFFIX not in v[1:-1])
@@ -126,7 +126,9 @@ def _has_token(view: dict) -> bool:
         if found:
             return
         if isinstance(n, dict):
-            for v in n.values():
+            for k, v in n.items():
+                if k in _NON_TOKEN_KEYS:
+                    continue
                 walk(v)
         elif isinstance(n, list):
             for v in n:
@@ -154,7 +156,9 @@ def expand_tokens(view: dict, visual: dict) -> dict:
     def walk(node, where):
         if isinstance(node, dict):
             for k, v in list(node.items()):
-                if _is_token(v):
+                if k in _NON_TOKEN_KEYS:
+                    continue
+                if _is_token(v, k):
                     try:
                         node[k] = copy.deepcopy(_dig(visual, v[1:-1]))
                     except KeyError:
@@ -183,10 +187,9 @@ def expand_tokens(view: dict, visual: dict) -> dict:
     return out
 
 
-def derive_bbox(el: dict) -> dict:
-    """freeform 只给 points，但下游（build / spec_lint / presence）一律按 bbox 取值。
-    在这里补一次，比在每个下游各写一段"没有 bbox 就用 points 算"安全。"""
-    if el.get("shape") == "freeform" and not el.get("bbox"):
+def derive_bbox(el: dict, force: bool = False) -> dict:
+    """freeform 只给 points，但下游（build / spec_lint / presence）一律按 bbox 取值。"""
+    if el.get("shape") == "freeform" and (force or not el.get("bbox")):
         pts = el.get("points") or []
         if len(pts) >= 3:
             xs = [float(p[0]) for p in pts]
@@ -244,6 +247,8 @@ def apply(spec: dict, ov: dict) -> tuple[dict, dict]:
                     el[k] = [float(x) for x in v]
                 else:
                     el[k] = copy.deepcopy(v)
+            if "points" in fields and "bbox" not in fields:
+                derive_bbox(el, force=True)
                 # 来源标记：这两个字段的**值本身没变**，但它们不再等于"extract 测出来的"。
                 # 下游据此区分
                 # "页面写的观测值"与"人后来盖上去的值"，所以只给这两个字段打标，
@@ -259,3 +264,44 @@ def apply(spec: dict, ov: dict) -> tuple[dict, dict]:
         for el in out.get(sec, []) or []:
             derive_bbox(el)
     return out, {"hits": hits, "added": added, "miss": miss}
+
+
+def resolve_asset_src(src: str | None, spec_dir: Path, fallback_cwd: bool = False) -> Path | None:
+    """统一解析素材路径：绝对路径 → 相对 spec_dir → 相对 spec_dir.parent。"""
+    if not src:
+        return None
+    p = Path(src)
+    if p.is_absolute():
+        return p if p.exists() else None
+    for base in (spec_dir, spec_dir.parent):
+        cand = base / src
+        if cand.exists():
+            return cand
+    if fallback_cwd:
+        cand = Path("assets") / p.name
+        if cand.exists():
+            return cand
+    return None
+
+
+def write_src_to_override(spec: dict, spec_path: Path) -> None:
+    """只把 assets[*].src 写进 override.json，spec.json 保持只读。"""
+    ov_path = spec_path.parent / "override.json"
+    ov = load(ov_path)
+    patch = {}
+    for el in spec.get("assets", []):
+        src = el.get("src")
+        if not src:
+            continue
+        p = Path(src)
+        try:
+            rel = p.resolve().relative_to(spec_path.parent.resolve())
+            src = str(rel).replace("\\", "/")
+        except ValueError:
+            src = str(p)
+        patch.setdefault("assets", {}).setdefault(el["id"], {})["src"] = src
+    if patch:
+        for k, v in patch["assets"].items():
+            ov.setdefault("assets", {}).setdefault(k, {}).update(v)
+        ov_path.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"  src → {ov_path.name}（{len(patch['assets'])} 项；spec.json 未动）")

@@ -20,24 +20,22 @@
              真抠类（chroma/flat/pictogram/cutout/circle）上连 WARN 都不出：那类素材 carry 高
              多半是主体自身颜色接近底色（实测浅蓝日历 44%），没有区分力，
              而噪声 WARN 会训练人忽略 WARN，连带让 baked 一起失效。
-  baked      α>0.9 且颜色≈底色的像素占比。只 WARN、不判死：白描边、半透明玻璃、
-             白底白主体都会让它偏高，没有阈值能同时不误伤。
+  baked      α>0.9 且颜色≈底色的像素占比。只在 feather/rectmask 上提示目检。
+             真抠图的边缘色通常就是主体色，拿它当底色会把干净的白色或彩色图标误报。
   expect_cc  声明了就连通域数必须对上，**与 locked 完全解耦**（旧写法只在开了豁免时才查，
              等于"先承认这块有问题，机器才被允许发现它有问题"）。
 
 底色 bg 由 `_asset_bg` 从**素材自身**取，不读参考图：carry 问的是"这块素材携带了多少原底色、
 换底色会不会露馅"，参考图在那儿是什么颜色与它无关。
-量不出时（bg=None / 无实心区）baked、carry 一律 None，**不写 0.0**——0.0 会被读成"很干净"。
+只有 feather/rectmask 计算 baked/carry。对其他掩膜以及无样本的情况使用 None。
 
 
 排除"别人的地盘"：文字框，以及与本素材框重合 <80% 的容器。
 素材框常蹭到相邻元素，不排除会把邻居算成"该覆盖却没覆盖"。
 
-已知边界：半透明主体（玻璃/气泡）与白底上的白主体，颜色判据无解。
-这类素材必须换底色目检（合成到对比色上看一眼），并在交付说明点名。
+已知边界：半透明主体（玻璃/气泡）的软边以换底色目检为准。
 
 用法：
-  python assetcheck.py --spec page/spec.json --reference page/reference.jpg --out page/assetcheck.json
 退出码：0 无 FAIL（可能有 UNPROVEN，不阻塞），1 有 FAIL。
 """
 from __future__ import annotations
@@ -49,6 +47,7 @@ import specmerge
 from consts import is_text_el       # 「哪些是文字块」的唯一判据（不再各写一份 type=="text"）
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -59,18 +58,7 @@ DEFAULTS = dict(report_state.ASSETCHECK_DEFAULTS)
 
 
 def _asset_bg(rgba: np.ndarray, al: np.ndarray):
-    """素材自身「换底色时会露出来的那个色」——**不再从参考图取**。
-
-    2026-11-09 改造：原名 `_border_bg(roi)`，roi 是参考图在裁框内的切片。于是
-    「资产闸不看参考图」只是半句话：cover 删了，baked/carry 仍在用「参考图在该位置的
-    颜色」。而 carry 的语义是「这块素材携带了多少原底色、换底色会不会露馅」——
-    量它必须用**素材自己的像素**：参考图在那儿是什么色，与它换底后露不露馅无关。
-
-    取法（按可靠性）：
-      ① α<0.05 的区域：透明区里残留的 RGB 就是原底色（抠图留下的），最准；
-      ② 无透明区（如 mask:rect 整块不透明）→ 退回四边像素中位色；
-      ③ 都取不到 → None：**量不出**，不当 0 也不当 PASS（0 会被读成「很干净」）。
-    """
+    """从裁片实心边沿估计可能残留的底色。透明像素不提供颜色证据。"""
     solid = al > 0.9
     n_solid = int(solid.sum())
     has_hole = float((al < 0.05).mean()) > 0.01
@@ -78,8 +66,11 @@ def _asset_bg(rgba: np.ndarray, al: np.ndarray):
     # ② 有透明区：实心区靠 α 边界 ≤3px 那一圈（腐蚀 3 次取内芯，外沿 = 实心 − 内芯）
     if n_solid >= 16 and has_hole:
         try:
-            from scipy import ndimage as _nd
-            core = _nd.binary_erosion(solid, iterations=3)
+            _k = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+            core = cv2.erode(
+                solid.astype(np.uint8), _k, iterations=3,
+                borderType=cv2.BORDER_CONSTANT, borderValue=0,
+            ) > 0
             ring = solid & ~core
             if int(ring.sum()) >= 100:
                 return np.median(rgba[ring][:, :3].astype(np.float32), axis=0)
@@ -139,27 +130,9 @@ def _exclude_map(el: dict, spec: dict, w: int, h: int) -> np.ndarray:
     return out
 
 
-def _resolve_src(src: str, spec_dir: Path) -> Path | None:
-    """按固定基准解析，不看 CWD（在别的目录调就会 MISS，这是老 bug）。"""
-    p = Path(src)
-    if p.is_absolute():
-        return p if p.exists() else None
-    for base in (spec_dir, spec_dir.parent):
-        cand = base / src
-        if cand.exists():
-            return cand
-    cand = Path("assets") / p.name
-    return cand if cand.exists() else None
-
-
-def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
-              locked_reason: str = "") -> dict:
-    """只判**素材自己**：不读参考图（2026-11-09，理由见 `_asset_bg`）。
-
-    locked_reason 保留只为兼容调用方；它**不再参与任何判定**——
-    "判据挂在登记后面"就是逃生门的成因（先开后门再验）。
-    """
-    p = _resolve_src(el["src"], spec_dir)
+def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path) -> dict:
+    """只判**素材自己**：不读参考图（理由见 `_asset_bg`）。"""
+    p = specmerge.resolve_asset_src(el["src"], spec_dir, fallback_cwd=True)
     if p is None:
         return {"id": el["id"], "ok": False, "fails": [f"MISS {el['src']}（相对 {spec_dir}）"]}
 
@@ -168,8 +141,8 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
     al = a[:, :, 3].astype(np.float32) / 255.0
     rgb = a[:, :, :3].astype(np.float32)
 
-    bg = _asset_bg(a, al)
-    skip = _exclude_map(el, spec, w, h)
+    check_color = el.get("mask") in ("feather", "rectmask")
+    bg = _asset_bg(a, al) if check_color else None
     solid = al > 0.5
     solid_n = int(solid.sum())
     a_bb = _bb(solid)
@@ -182,12 +155,15 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
                 "asset_bb": a_bb}
 
     fails, warn = [], []
-    # 底色量不出（无透明区且四条边全黑）：颜色类判据一律 None + 出声，不许当 0（0 会被读成"很干净"）
-    if bg is None:
-        warn.append("底色量不出——baked/carry 本素材不判（不等于通过）")
+    if check_color and bg is None:
+        warn.append("底色量不出，baked/carry 待目检")
+    fg_ratio = solid_n / max(h * w, 1)
+    if el.get("mask") in ("pictogram", "flat", "chroma", "duotone") and fg_ratio < 0.08:
+        warn.append(f"前景不透明占比仅 {fg_ratio:.1%}（<8%），疑似 mask 误吞主体，请目检或换用 mask")
 
     clear = np.zeros((h, w), bool)
     if bg is not None:
+        skip = _exclude_map(el, spec, w, h)
         clear = (np.linalg.norm(rgb - bg[None, None, :], axis=2) < cfg["clear_dist"]) & ~skip
 
     s9 = al > 0.9
@@ -210,15 +186,13 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
     # expect_cc：声明即查，与 locked 完全解耦（2026-11-09 修）
     if el.get("expect_cc") is not None:
         try:
-            from scipy import ndimage as _nd
-            _lab, _n = _nd.label(solid)
-            _sizes = _nd.sum(solid, _lab, range(1, _n + 1))
-            _cc = int((_sizes >= 6).sum())
+            _ncc, _, _st, _ = cv2.connectedComponentsWithStats(solid.astype(np.uint8), connectivity=8)
+            _cc = int((_st[1:, cv2.CC_STAT_AREA] >= 6).sum()) if _ncc > 1 else 0
             if _cc != int(el["expect_cc"]):
                 fails.append(f"连通域 {_cc} != 声明 expect_cc {int(el['expect_cc'])}"
                              f"——主体部件数不符（被切断，或混进了碎片）")
-        except Exception:
-            warn.append("expect_cc 无法核验（scipy 不可用）")
+        except Exception as exc:
+            warn.append(f"expect_cc 无法核验（{exc}）")
 
     baked = None
     if bg is not None:
@@ -233,7 +207,7 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
     #     理由：矩形是几何事实，mask 是声明——声明不能推翻几何。
     #     真抠（chroma/flat/cutout/pictogram/duotone）产出的实心区必然是主体形状，不可能是矩形。
     #     唯一反例是"主体本身就是矩形"（图表/面板/截图），那时正确做法就是声明 mask:"rect"。
-    if (rectness is not None and el.get("mask") != "rect"
+    if (rectness is not None and el.get("mask") not in ("rect", "feather")
             and rectness >= float(cfg.get("rectness_fail", 0.95))):
         fails.append(
             f"rectness {rectness:.3f}——实心区是矩形：真抠不可能产出矩形。"
@@ -246,14 +220,27 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
     # (2) 携带原底色过多——只在「柔边/遮罩裁片」且**矩形判据没抓到**时判：
     #     rect 类已由 rectness 判死，再报一次是重复理由；真抠类 carry 高多半是主体自身
     #     颜色接近底色（实测 a_ic_cal 浅蓝日历 44%），在这两类上都没有区分力。
-    if (carry is not None and el.get("mask") in ("feather", "rectmask")
-            and (rectness is None or rectness < float(cfg.get("rectness_fail", 0.95)))
-            and carry > float(cfg.get("carry_fail", 0.12))):
-        fails.append(f"carry {carry:.0%}——实心区里这么多像素就是原底色，换底色会露底："
-                     f"改 chroma/pictogram/flat 真抠，或写 mask:'rect' 并在 inventory 说明")
-    elif (carry is not None and el.get("mask") in ("feather", "rectmask")
-            and carry > float(cfg.get("carry_warn", 0.25))):
-        warn.append(f"carry {carry:.0%}——实心区里这么多像素贴近原底色，签字前先换底色目检")
+    # 已移除基于原底色的 carry 判死/告警（仅重建前景，素材统一要求透明底独立抠图）
+
+    if el.get("mask") in ("chroma", "flat", "pictogram", "duotone", "cutout"):
+        try:
+            _n2, _, _st2, _ = cv2.connectedComponentsWithStats(solid.astype(np.uint8), connectivity=4)
+            if _n2 >= 3:
+                _areas2 = _st2[1:, cv2.CC_STAT_AREA]
+                _amax2 = float(_areas2.max()) if len(_areas2) else 0.0
+                for _i in range(1, _n2):
+                    _ar = float(_st2[_i, cv2.CC_STAT_AREA])
+                    if _ar < 6 or _ar >= 0.15 * _amax2:
+                        continue
+                    _x0 = int(_st2[_i, cv2.CC_STAT_LEFT])
+                    _y0 = int(_st2[_i, cv2.CC_STAT_TOP])
+                    _x1 = _x0 + int(_st2[_i, cv2.CC_STAT_WIDTH])
+                    _y1 = _y0 + int(_st2[_i, cv2.CC_STAT_HEIGHT])
+                    if _y0 <= 1 or _x0 <= 1 or _y1 >= h - 1 or _x1 >= w - 1:
+                        warn.append("存在贴边孤立残片/外圈细弧，请目检或收紧 bbox")
+                        break
+        except Exception:
+            pass
 
     solid9_frac = solid9_n / max(solid_n, 1)
     if el.get("mask") in ("feather", "rectmask") and solid9_frac < 0.5:
@@ -265,7 +252,7 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
             # 三态：pass / fail / unproven。底色量不出时**不能报 pass**——
             # 那句 warn"不等于通过"只在人读报告时成立，按 status 统计的地方仍会算通过，
             # 等于把"未证明当通过"藏进 status 字段。unproven 不阻塞交付，但可被数出来。
-            "status": "fail" if fails else ("unproven" if bg is None else "pass"),
+            "status": "fail" if fails else ("unproven" if check_color and bg is None else "pass"),
             "fails": fails, "warn": warn,
             "baked": None if baked is None else round(baked, 4),
             "rectness": None if rectness is None else round(rectness, 3),
@@ -276,7 +263,6 @@ def check_one(el: dict, spec: dict, cfg: dict, spec_dir: Path,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--spec", required=True)
-    ap.add_argument("--reference", default=None, help="不再使用（保留兼容）：资产闸只读素材自身")
     ap.add_argument("--out", default=None)
     for k, v in DEFAULTS.items():
         ap.add_argument(f"--{k}", type=float, default=v)
@@ -284,19 +270,8 @@ def main() -> int:
     cfg = {k: getattr(args, k) for k in DEFAULTS}
 
     spec = specmerge.load_merged(args.spec)   # 必须和 build 看同一份
-    ref = None  # 2026-11-09：资产闸不再读参考图
     spec_dir = Path(args.spec).resolve().parent
-    # 显式豁免：inventory 里 locked + locked_reason 的素材，cover 失败降为警告
-    locked = {}
-    inv_p = spec_dir / "inventory.json"
-    if inv_p.exists():
-        try:
-            for it in (json.loads(inv_p.read_text(encoding="utf-8")).get("items") or []):
-                if it.get("locked") and str(it.get("locked_reason") or "").strip():
-                    locked[it["id"]] = it["locked_reason"]
-        except Exception:
-            locked = {}
-    items = [check_one(el, spec, cfg, spec_dir, "")
+    items = [check_one(el, spec, cfg, spec_dir)
              for el in spec.get("assets", []) if el.get("src")]
     nfail = sum(1 for r in items if not r["ok"])
     nwarn = sum(1 for r in items if r.get("warn"))

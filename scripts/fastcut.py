@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import cv2
@@ -41,7 +42,8 @@ def _emit(el: dict, rgb: np.ndarray, alpha: np.ndarray, outdir: Path) -> Path:
     dark[:] = (18, 22, 30)
     for c in range(3):
         dark[:, :, c] = rgb[:, :, c] * alpha + dark[:, :, c] * (1 - alpha)
-    Image.fromarray(dark.astype(np.uint8)).save(outdir / f"{el['id']}-dark.png")
+    if os.environ.get("PPT_DEBUG_DARK") == "1":
+        Image.fromarray(dark.astype(np.uint8)).save(outdir / f"{el['id']}-dark.png")
     return p
 
 
@@ -52,53 +54,61 @@ def _hex2rgb(v, default=(255, 255, 255)):
     return np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.float32)
 
 
-def _write_src_to_override(spec: dict, spec_path: Path) -> None:
-    """只把 assets[*].src 写进 override.json，spec.json 保持只读。
 
-    为什么必须改：spec 的唯一写者是 extract.py。这两个工具原来整份回写 spec，
-    等于给 spec 加了第二、第三个写者——extract 一重跑就把 src 冲掉（2.4.5 事故的结构成因）。
-    只写 src，且只写相对 spec 的路径，换机器也能用。
-    """
-    import specmerge
-    ov_path = spec_path.parent / "override.json"
-    ov = specmerge.load(ov_path)
-    patch = {}
-    for el in spec.get("assets", []):
-        src = el.get("src")
-        if not src:
-            continue
-        p = Path(src)
-        try:
-            rel = p.resolve().relative_to(spec_path.parent.resolve())
-            src = str(rel).replace("\\", "/")
-        except ValueError:
-            src = str(p)
-        patch.setdefault("assets", {}).setdefault(el["id"], {})["src"] = src
-    if patch:
-        for k, v in patch["assets"].items():
-            ov.setdefault("assets", {}).setdefault(k, {}).update(v)
-        ov_path.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
-        print(f"  src → {ov_path.name}（{len(patch['assets'])} 项；spec.json 未动）")
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spec", required=True)
+    ap.add_argument("--spec", default="")
     ap.add_argument("--image", required=True)
-    ap.add_argument("--outdir", required=True)
+    ap.add_argument("--outdir", default="")
     ap.add_argument("--force-ids", default="",
                     help="逗号分隔：这些素材即使已有 src 也重生成（依赖摘要变了时由 cycle 调用）")
+    ap.add_argument("--box", default="", help="单框调试模式：x0,y0,x1,y1（免改 spec.json）")
+    ap.add_argument("--mask", default="", choices=MASK_KINDS, help="单框调试模式下的 mask 类型")
+    ap.add_argument("--out", default="", help="单框调试模式输出 PNG 路径")
+    ap.add_argument("--flat-tol", type=int, default=None)
+    ap.add_argument("--chroma-sat", type=float, default=None)
+    ap.add_argument("--picto-minbg", type=float, default=None)
+    ap.add_argument("--duo-bg-deg", type=int, default=None)
+    ap.add_argument("--duo-noise", type=float, default=None)
+    ap.add_argument("--circle", default="", help="cx,cy,r")
+    ap.add_argument("--feather-px", default="", help="l,t,r,b")
     a = ap.parse_args()
-    force = {x.strip() for x in a.force_ids.split(",") if x.strip()}
 
-    import specmerge
-    spec = specmerge.load_merged(a.spec)   # 必须看见 override.add 的素材（人手补的圆形素材就在那）
     img = np.array(Image.open(a.image).convert("RGB"))
     H, W = img.shape[:2]
-    outdir = Path(a.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
 
-    todo = [x for x in spec.get("assets", [])
-            if (not x.get("src") or x.get("id") in force) and x.get("mask") in MASK_KINDS]
+    debug_mode = bool(a.box)
+    if debug_mode:
+        if not a.mask or not a.out:
+            raise SystemExit("单框调试模式必须同时提供 --box、--mask 与 --out")
+        out_p = Path(a.out)
+        outdir = out_p.parent
+        outdir.mkdir(parents=True, exist_ok=True)
+        el = {
+            "id": out_p.stem,
+            "bbox": [float(v) for v in a.box.split(",")],
+            "mask": a.mask,
+        }
+        if a.flat_tol is not None: el["flat_tol"] = a.flat_tol
+        if a.chroma_sat is not None: el["chroma_sat"] = a.chroma_sat
+        if a.picto_minbg is not None: el["picto_minbg"] = a.picto_minbg
+        if a.duo_bg_deg is not None: el["duo_bg_deg"] = a.duo_bg_deg
+        if a.duo_noise is not None: el["duo_noise"] = a.duo_noise
+        if a.circle: el["circle"] = [float(v) for v in a.circle.split(",")]
+        if a.feather_px: el["feather_px"] = [int(v) for v in a.feather_px.split(",")]
+        spec = {"assets": [el]}
+        todo = [el]
+    else:
+        if not a.spec or not a.outdir:
+            raise SystemExit("常规模式必须提供 --spec 与 --outdir（单框调试请用 --box --mask --out）")
+        force = {x.strip() for x in a.force_ids.split(",") if x.strip()}
+        import specmerge
+        spec = specmerge.load_merged(a.spec)   # 必须看见 override.add 的素材（人手补的圆形素材就在那）
+        outdir = Path(a.outdir)
+        outdir.mkdir(parents=True, exist_ok=True)
+        todo = [x for x in spec.get("assets", [])
+                if (not x.get("src") or x.get("id") in force) and x.get("mask") in MASK_KINDS]
     fails = 0
     for el in todo:
         if el.get("mask") == "circle":
@@ -144,7 +154,8 @@ def main() -> int:
             dark[:] = (18, 22, 30)
             for c in range(3):
                 dark[:, :, c] = sub[:, :, c] * alpha + dark[:, :, c] * (1 - alpha)
-            Image.fromarray(dark.astype(np.uint8)).save(outdir / f"{el['id']}-dark.png")
+            if os.environ.get("PPT_DEBUG_DARK") == "1":
+                Image.fromarray(dark.astype(np.uint8)).save(outdir / f"{el['id']}-dark.png")
             continue
 
         if el.get("mask") == "chroma":
@@ -171,17 +182,24 @@ def main() -> int:
                 amax = float(areas.max())
                 keep = np.zeros(ncc, np.uint8)
                 for i in range(1, ncc):
-                    av = float(areas[i - 1])
+                    bx, by, bw, bh, av = [float(v) for v in st[i]]
+                    touches_rim = (bx <= 1 or by <= 1 or bx + bw >= w - 1 or by + bh >= h - 1)
+                    if touches_rim and av < 0.25 * amax and not el.get("chroma_keep_rim"):
+                        continue
                     if av >= 6 and av >= max(0.02 * amax, 0.0015 * w * h):
                         keep[i] = 1
                 if keep.sum():
                     m = keep[lab].astype(np.uint8)
-            ff = m.copy()
-            holes = np.zeros((h + 2, w + 2), np.uint8)
+            ff = np.pad(m, 1, mode="constant", constant_values=0)
+            holes = np.zeros((h + 4, w + 4), np.uint8)
             cv2.floodFill(ff, holes, (0, 0), 1)
-            m = np.clip(m + (ff == 0).astype(np.uint8), 0, 1)
+            m = np.clip(m + (ff[1:-1, 1:-1] == 0).astype(np.uint8), 0, 1)
             alpha = np.clip(cv2.GaussianBlur(m.astype(np.float32), (3, 3), 0.6), 0, 1)
-            bg = np.array([255.0, 255.0, 255.0])          # 图标所在底盘是白的
+            bg_mask = (m == 0)
+            if int(bg_mask.sum()) >= 16:
+                bg = np.median(sub[bg_mask], axis=0)
+            else:
+                bg = np.array([255.0, 255.0, 255.0])
             band = (alpha > 0.05) & (alpha < 0.95)
             clean = sub.copy()
             if band.any():
@@ -201,18 +219,32 @@ def main() -> int:
             dark = np.zeros_like(sub); dark[:] = (18, 22, 30)
             for c in range(3):
                 dark[:, :, c] = clean[:, :, c] * alpha + dark[:, :, c] * (1 - alpha)
-            Image.fromarray(dark.astype(np.uint8)).save(outdir / f"{el['id']}-dark.png")
+            if os.environ.get("PPT_DEBUG_DARK") == "1":
+                Image.fromarray(dark.astype(np.uint8)).save(outdir / f"{el['id']}-dark.png")
             continue
 
         if el.get("mask") == "rect":
-            # 整块留图：不切 α，直接裁原图。SKILL §3 表的第一行就是它，但以前没有工具产这张 PNG，
-            # 落到 build 就是 MISS（2026-11-07 page 32 实测：小图标改 rect 后全部缺图）。
+            # 整块留图：默认不切 α，直接裁原图；写 radius_px > 0 时用 4x 超采样生成抗锯齿圆角透明 α。
             x0, y0, x1, y1 = [int(round(v)) for v in el["bbox"]]
             x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
             sub = img[y0:y1, x0:x1].astype(np.float32)
-            alpha = np.ones(sub.shape[:2], dtype=np.float32)
-            _emit(el, sub, alpha, outdir)
-            print(f"  OK   {el['id']} rect {sub.shape[1]}x{sub.shape[0]}（整块留图，不透明）")
+            h, w = sub.shape[:2]
+            rad = float(el.get("radius_px") or 0)
+            if rad > 0:
+                from PIL import ImageDraw
+                s = 4
+                r_clamped = min(rad, min(w, h) / 2.0)
+                mask_hi = Image.new("L", (w * s, h * s), 0)
+                ImageDraw.Draw(mask_hi).rounded_rectangle(
+                    [0, 0, w * s - 1, h * s - 1], radius=int(round(r_clamped * s)), fill=255
+                )
+                alpha = np.array(mask_hi.resize((w, h), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+                _emit(el, sub, alpha, outdir)
+                print(f"  OK   {el['id']} rect {w}x{h}（圆角留图 radius_px={rad:g}）")
+            else:
+                alpha = np.ones((h, w), dtype=np.float32)
+                _emit(el, sub, alpha, outdir)
+                print(f"  OK   {el['id']} rect {w}x{h}（整块留图，不透明）")
             continue
 
         if el.get("mask") == "feather":
@@ -238,8 +270,8 @@ def main() -> int:
             alpha = np.clip(alpha, 0, 1)
             _emit(el, sub, alpha, outdir)
             corners = [float(alpha[0, 0]), float(alpha[0, -1]), float(alpha[-1, 0]), float(alpha[-1, -1])]
-            need_zero = (L > 0 and T > 0) or (R > 0 and T > 0) or (L > 0 and B > 0) or (R > 0 and B > 0)
-            ok = (max(corners) < 0.02) if need_zero else True
+            req = [L > 0 or T > 0, R > 0 or T > 0, L > 0 or B > 0, R > 0 or B > 0]
+            ok = all(c < 0.02 for c, r in zip(corners, req) if r)
             print(f"  {'OK  ' if ok else 'FAIL'} {el['id']} feather {w}x{h} 羽化(L{L:g}T{T:g}R{R:g}B{B:g}) 角={[round(c, 2) for c in corners]}")
             if not ok:
                 fails += 1
@@ -296,8 +328,8 @@ def main() -> int:
                 continue
             _emit(el, sub, alpha, outdir)
             corners = [float(alpha[0, 0]), float(alpha[0, -1]), float(alpha[-1, 0]), float(alpha[-1, -1])]
-            need_zero = (L > 0 and T > 0) or (R > 0 and T > 0) or (L > 0 and B > 0) or (R > 0 and B > 0)
-            ok = (max(corners) < 0.02) if need_zero else True
+            req = [L > 0 or T > 0, R > 0 or T > 0, L > 0 or B > 0, R > 0 or B > 0]
+            ok = all(c < 0.02 for c, r in zip(corners, req) if r)
             print(f"  {'OK  ' if ok else 'FAIL'} {el['id']} rectmask {w}x{h} "
                   f"羽化(L{L:g}T{T:g}R{R:g}B{B:g}) 排除{len(rects)}块/{cleared}px 角={[round(c, 2) for c in corners]}")
             if not ok:
@@ -314,9 +346,17 @@ def main() -> int:
             h, w = sub.shape[:2]
             tol = float(el.get("flat_tol", 18))
             edge_tol = max(42.0, 2 * tol)
-            bg = _hex2rgb(el.get("bg_color")) if el.get("bg_color") else \
-                np.median(np.concatenate([sub[0], sub[-1], sub[:, 0], sub[:, -1]]), axis=0)
-            d = np.linalg.norm(sub - bg[None, None, :], axis=2)
+            border = np.concatenate([sub[0], sub[-1], sub[:, 0], sub[:, -1]], axis=0)
+            bg = _hex2rgb(el.get("bg_color")) if el.get("bg_color") else np.median(border, axis=0)
+            if el.get("bg_color"):
+                d = np.linalg.norm(sub - bg[None, None, :], axis=2)
+            else:
+                border_ok = border[np.linalg.norm(border - bg, axis=1) <= max(95.0, edge_tol * 2.2)]
+                if len(border_ok) == 0:
+                    border_ok = border
+                idx = np.linspace(0, len(border_ok) - 1, min(32, len(border_ok)), dtype=int)
+                b_samples = border_ok[idx]
+                d = np.linalg.norm(sub[:, :, None, :] - b_samples[None, None, :, :], axis=3).min(axis=2)
             allowed = (d <= edge_tol).astype(np.uint8)
             ff = allowed.copy()
             flood_mask = np.zeros((h + 2, w + 2), np.uint8)
@@ -366,22 +406,38 @@ def main() -> int:
             # → 整块被当污染丢掉（2026-11-07 徽章实测：覆盖率 0.1%）。给一个可调下限：
             # picto_minbg 默认 12（纯白底），底盘偏蓝时提到 40 左右可把环与主体分开。
             minbg = float(el.get("picto_minbg", 12))
-            fg = ((B_ >= 80) & (B_ - R_ >= 24) & (B_ - G_ >= minbg)).astype(np.uint8)
-            ncc, lab, st, _ = cv2.connectedComponentsWithStats(fg, 8)
-            keep = np.zeros_like(fg)
-            kept = 0
-            for i in range(1, ncc):
-                x, y, bw, bh, area = st[i]
-                touches = x == 0 or y == 0 or x + bw >= w or y + bh >= h
-                if (not touches) and area >= 4:
-                    keep[lab == i] = 1
-                    kept += 1
-            ff = keep.copy()
-            holes = np.zeros((h + 2, w + 2), np.uint8)
+            def _picto_pass(br_thr: float, bg_thr: float):
+                fg_ = ((B_ >= 80) & (B_ - R_ >= br_thr) & (B_ - G_ >= bg_thr)).astype(np.uint8)
+                ncc_, lab_, st_, _ = cv2.connectedComponentsWithStats(fg_, 8)
+                keep_ = np.zeros_like(fg_)
+                kept_ = 0
+                for i in range(1, ncc_):
+                    x, y, bw, bh, area = st_[i]
+                    touches = x == 0 or y == 0 or x + bw >= w or y + bh >= h
+                    if (not touches) and area >= 4:
+                        keep_[lab_ == i] = 1
+                        kept_ += 1
+                return keep_, kept_
+
+            keep, kept = _picto_pass(24.0, minbg)
+            if kept == 0:
+                keep2, kept2 = _picto_pass(45.0, max(minbg, 30.0))
+                if kept2 > 0:
+                    keep, kept = keep2, kept2
+                    print(f"  NOTE {el['id']} pictogram 贴边粘连，已自动收紧阈值重算")
+            ff = np.pad(keep, 1, mode="constant", constant_values=0)
+            holes = np.zeros((h + 4, w + 4), np.uint8)
             cv2.floodFill(ff, holes, (0, 0), 1)
-            keep = np.clip(keep + (ff == 0).astype(np.uint8), 0, 1)
+            keep = np.clip(keep + (ff[1:-1, 1:-1] == 0).astype(np.uint8), 0, 1)
             alpha = np.clip(cv2.GaussianBlur(keep.astype(np.float32), (3, 3), 0.6), 0, 1)
-            _emit(el, sub, alpha, outdir)
+            bg_mask = (keep == 0)
+            bg_p = np.median(sub[bg_mask], axis=0) if int(bg_mask.sum()) >= 16 else np.array([255.0, 255.0, 255.0])
+            clean_p = sub.copy()
+            band_p = (alpha > 0.05) & (alpha < 0.95)
+            if band_p.any():
+                aa = alpha[band_p][:, None]
+                clean_p[band_p] = np.clip((sub[band_p] - (1.0 - aa) * bg_p[None, :]) / aa, 0, 255)
+            _emit(el, clean_p, alpha, outdir)
             cov = float((alpha > 0.5).mean())
             ok = kept >= 1 and 0.01 < cov < 0.92
             print(f"  {'OK  ' if ok else 'FAIL'} {el['id']} pictogram {w}x{h} 保留连通域={kept} 覆盖={cov:.1%}")
@@ -407,8 +463,8 @@ def main() -> int:
 
             # ① 底色模型：逐行取左右 edge 条带的中位数，拟 deg 次多项式（吃掉竖向渐变）。
             #    为什么按行而不是整块取一个常数：胶囊本身有竖向明暗，一个常数会在亮的那头留脏雾。
-            deg = int(el.get("duo_bg_deg", 3))
-            edge = max(2, int(el.get("duo_bg_edge", 4)))
+            deg = min(int(el.get("duo_bg_deg", 3)), max(0, h - 1))
+            edge = max(2, min(int(el.get("duo_bg_edge", 4)), max(1, w // 4)))
             strip = np.concatenate([sub[:, :edge], sub[:, -edge:]], axis=1)
             per_row = np.median(strip, axis=1)
             ys = np.arange(h, dtype=np.float32)
@@ -416,10 +472,12 @@ def main() -> int:
             for c in range(3):
                 bg[:, :, c] = np.polyval(np.polyfit(ys, per_row[:, c], deg), ys)[:, None]
 
-            # ② 前景色：给了 duo_fg 就用；否则取最亮 1% 的均值（单色前景必然在最亮的那些像素里）
-            lum = sub.mean(axis=2)
-            fg = (_hex2rgb(el["duo_fg"]) if el.get("duo_fg")
-                  else sub[lum >= np.percentile(lum, 99)].mean(axis=0))
+            # ② 前景色：给了 duo_fg 就用；否则取距估计底色欧氏距离最远的 1% 像素均值（同时兼容深底亮图与浅底深图）
+            if el.get("duo_fg"):
+                fg = _hex2rgb(el["duo_fg"])
+            else:
+                dist_bg = np.linalg.norm(sub - bg, axis=2)
+                fg = sub[dist_bg >= np.percentile(dist_bg, 99)].mean(axis=0)
             vec = fg[None, None, :] - bg
             alpha = np.clip(((sub - bg) * vec).sum(axis=2)
                             / np.maximum((vec * vec).sum(axis=2), 1e-6), 0, 1)
@@ -428,16 +486,18 @@ def main() -> int:
             #    α=32~36/255 的假角（assetcheck 会报"方片底会露直角"），0.16 时四角全 0，
             #    且连通域数与不透明占比一字不变（2/10、50.2%/30.9%）。
             alpha[alpha < float(el.get("duo_noise", 0.16))] = 0
-            rgb = np.broadcast_to(fg, alpha.shape + (3,)).astype(np.float32)
-            _emit(el, rgb, alpha, outdir)
-
-            # ④ 自检（三件，任一不过就 FAIL，不静默）
-            #    a) 贴边不许有内容：框小了会把主体切断（与 circle 的角检查同一哲学）
-            # 用 **max** 不用 mean：细射线被裁时只在边上留 3~4 个 α>0.5 像素，mean 会把它摊薄
-            # 到 0.05 判 OK（实测 ic_bulb 的右缘 max=0.94 / mean=0.046）。这条自检存在的意义
-            # 就是拦"细特征被裁"，用均值等于对它最该防的失效模式免疫。
             rim = max(float(alpha[0].max()), float(alpha[-1].max()),
                       float(alpha[:, 0].max()), float(alpha[:, -1].max()))
+            if 0.15 < rim <= 0.50 and h >= 6 and w >= 6:
+                alpha[0, :] = 0.0; alpha[-1, :] = 0.0
+                alpha[:, 0] = 0.0; alpha[:, -1] = 0.0
+                alpha[1, :] *= 0.5; alpha[-2, :] *= 0.5
+                alpha[:, 1] *= 0.5; alpha[:, -2] *= 0.5
+                rim = max(float(alpha[0].max()), float(alpha[-1].max()),
+                          float(alpha[:, 0].max()), float(alpha[:, -1].max()))
+                print(f"  NOTE {el['id']} duotone 边缘柔光擦边已平滑衰减")
+            rgb = np.broadcast_to(fg, alpha.shape + (3,)).astype(np.float32)
+            _emit(el, rgb, alpha, outdir)
             #    b) 前景色纯度：α>0.5 的核心区里，平均色应贴近 fg（否则说明投影把底色调了进来）
             core = alpha > 0.5
             tint = (float(np.abs(sub[core] - fg).mean()) if core.sum() else 0.0)
@@ -445,7 +505,8 @@ def main() -> int:
             ncc, _, st, _ = cv2.connectedComponentsWithStats(core.astype(np.uint8), 8)
             cc = int(sum(1 for i in range(1, ncc) if st[i, cv2.CC_STAT_AREA] >= 6))
             want_cc = el.get("expect_cc")
-            ok = rim <= 0.15 and tint <= float(el.get("duo_tint_max", 24))
+            cov_core = float(core.mean())
+            ok = (0.005 < cov_core < 0.98) and rim <= 0.15 and tint <= float(el.get("duo_tint_max", 24))
             if want_cc is not None:
                 ok = ok and cc == int(want_cc)
             print(f"  {'OK  ' if ok else 'FAIL'} {el['id']} duotone {w}x{h} "
@@ -456,7 +517,8 @@ def main() -> int:
                 fails += 1
             continue
 
-    _write_src_to_override(spec, Path(a.spec))
+    if not debug_mode:
+        specmerge.write_src_to_override(spec, Path(a.spec))
     return 1 if fails else 0
 
 

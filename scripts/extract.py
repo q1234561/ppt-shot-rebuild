@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 # 行高/换算常量的唯一真值在 consts.py，这里不重复定义（2.0.1 起）
-from consts import px_to_pt, spacing_for_pitch
+from consts import ink_mask, px_to_pt, spacing_for_pitch
 # 字体/粗细/字号/字距的唯一真值在 style.py（本文件不设字体常量）
 import style
 
@@ -31,21 +31,47 @@ def dpi_of(w_px: int) -> float:
 
 # ---------------------------------------------------------------- OCR 行
 def ocr_lines(img_path: Path) -> list[dict]:
-    from rapidocr_onnxruntime import RapidOCR
-
     im = Image.open(img_path).convert("RGB")
-    ocr = RapidOCR()
-    res, _ = ocr(np.array(im)[:, :, ::-1])
-    out = []
-    for box, txt, conf in (res or []):
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        out.append({
-            "text": txt.strip(),
-            "bbox": [float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))],
-            "conf": float(conf),
-        })
-    return out
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        ocr = RapidOCR()
+        res, _ = ocr(np.array(im)[:, :, ::-1])
+        out = []
+        for box, txt, conf in (res or []):
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            out.append({
+                "text": txt.strip(),
+                "bbox": [float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))],
+                "conf": float(conf),
+            })
+        return out
+    except ImportError:
+        import pytesseract
+        langs = set(pytesseract.get_languages(config=""))
+        lang = "chi_sim+eng" if "chi_sim" in langs else "eng"
+        print(f"NOTE: rapidocr_onnxruntime 未安装，回落 pytesseract (lang={lang})")
+        data = pytesseract.image_to_data(im, lang=lang, output_type=pytesseract.Output.DICT)
+        groups: dict[tuple, list] = {}
+        n = len(data["text"])
+        for i in range(n):
+            t = (data["text"][i] or "").strip()
+            if not t:
+                continue
+            key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+            x, y, w, h = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
+            conf = max(0.0, float(data["conf"][i]) / 100.0)
+            groups.setdefault(key, []).append((t, x, y, x + w, y + h, conf))
+        out = []
+        for items in groups.values():
+            txt = " ".join(it[0] for it in items)
+            out.append({
+                "text": txt,
+                "bbox": [float(min(it[1] for it in items)), float(min(it[2] for it in items)),
+                         float(max(it[3] for it in items)), float(max(it[4] for it in items))],
+                "conf": float(sum(it[5] for it in items) / len(items)),
+            })
+        return out
 
 
 # ---------------------------------------------------------------- 墨迹框 / 颜色
@@ -84,7 +110,7 @@ def ink_density(rgb: np.ndarray, box, text_color: str, pad: int = 10) -> float:
     outer = rgb[oy0:oy1, ox0:ox1]
     if outer.size < 48:
         return 0.0
-    m = style.ink_mask(outer, text_color)
+    m = ink_mask(outer, text_color)
     inner = m[y0 - oy0:y1 - oy0, x0 - ox0:x1 - ox0]
     if inner.size < 16:
         return 0.0
@@ -236,7 +262,7 @@ def normalize_size_groups(elements: list[dict], *,
             continue
         med = float(np.median([e["size_pt"] for e in row]))
         for e in row:
-            if abs(e["size_pt"] - med) / med > 0.06:
+            if med > 0 and abs(e["size_pt"] - med) / med > 0.06:
                 notes.append(f"{e['id']}: 字号 {e['size_pt']}->{med:.1f}（同排归一）")
                 if normalized_out is not None:
                     normalized_out.append({"id": e["id"], "kind": "size",
@@ -373,23 +399,28 @@ def probe_style(rgb: np.ndarray, bbox, obstacles, bg, min_delta: int = 12):
     if ix1 - ix0 < 10 or iy1 - iy0 < 10:
         return None
 
-    yy, xx = np.mgrid[0:H, 0:W]
-    valid = (xx >= ix0) & (xx < ix1) & (yy >= iy0) & (yy < iy1)
+    # 局部切片 mgrid，避免为每个容器分配全图 ~25MB 网格（提速 10~30x）
+    sub_rgb = rgb[iy0:iy1, ix0:ix1]
+    sh, sw = sub_rgb.shape[:2]
+    yy, xx = np.mgrid[iy0:iy1, ix0:ix1]
+    valid = np.ones((sh, sw), dtype=bool)
     for o in obstacles:
-        valid &= ~((xx >= o[0] - 2) & (xx <= o[2] + 2) & (yy >= o[1] - 2) & (yy <= o[3] + 2))
+        ox0, oy0, ox1, oy1 = int(o[0] - 2), int(o[1] - 2), int(o[2] + 2), int(o[3] + 2)
+        if ox1 < ix0 or ox0 >= ix1 or oy1 < iy0 or oy0 >= iy1:
+            continue
+        valid &= ~((xx >= ox0) & (xx <= ox1) & (yy >= oy0) & (yy <= oy1))
     if valid.sum() < 300:
         return None
 
     def ends(axis_coord):
-        c = np.where(valid)[0] if axis_coord is None else None
         coords = axis_coord[valid]
         lo, hi = np.percentile(coords, 10), np.percentile(coords, 90)
         mA = valid & (axis_coord <= lo)
         mB = valid & (axis_coord >= hi)
         if mA.sum() < 40 or mB.sum() < 40:
             return None
-        A = np.median(rgb[mA], axis=0).astype(int)
-        B = np.median(rgb[mB], axis=0).astype(int)
+        A = np.median(sub_rgb[mA], axis=0).astype(int)
+        B = np.median(sub_rgb[mB], axis=0).astype(int)
         if np.abs(A - bg).max() < 10 or np.abs(B - bg).max() < 10:
             return None
         return A, B
@@ -473,7 +504,6 @@ def main() -> int:
             "size_pt": st["size_pt"],
             "weight": st["weight"],
             "letter_spacing_pt": 0.0,
-            "_ink_density": dens,      # 历史字段，当前无消费者；改字后重解字号用逐字 pitch 反解（SKILL.md §4）
             "color": _most_common([g["color"] for g in group]),
             "line_spacing": round(spacing, 2),
             "lines": len(group),
@@ -497,9 +527,8 @@ def main() -> int:
     # 容器去重：只留"含文字"或"面积 > 2% 页"的，避免背景碎块
     keep = []
     for c in containers:
-        cx = (c["bbox"][0] + c["bbox"][2]) / 2
-        cy = (c["bbox"][1] + c["bbox"][3]) / 2
-        contains = any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in text_boxes)
+        bx0, by0, bx1, by1 = c["bbox"]
+        contains = any(bx0 <= (b[0] + b[2]) / 2 <= bx1 and by0 <= (b[1] + b[3]) / 2 <= by1 for b in text_boxes)
         big = (c["bbox"][2] - c["bbox"][0]) * (c["bbox"][3] - c["bbox"][1]) > 0.02 * W * H
         if contains or big:
             keep.append(c)

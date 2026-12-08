@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""spec_lint.py — spec 层合法性检查（不渲染、不看图）。
+"""spec_lint.py — spec 层合法性检查，无需渲染。已有 PNG 时读取透明通道核对遮挡。
 
 为什么判定要放在这一层（实测结论）：
   用渲染图判字号，六种掩膜都失败（连通域 / 投影 / 颜色 / 列分位 / 长直段 / 字高比）。
@@ -20,6 +20,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import re
 from collections import defaultdict
 from pathlib import Path
@@ -27,8 +29,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # scripts/，取 specmerge
 import specmerge
 import style                                                          # noqa: E402
-from consts import (DPI_DEFAULT, BOX_PAD_RATIO, BOX_PAD_EM, pt_to_px,   # noqa: E402
-                    NON_TEXT_KINDS, SHAPE_NAMES, parse_hex_color, parse_line_style)
+from consts import (DPI_DEFAULT, BOX_PAD_RATIO, BOX_PAD_EM, LINE_EM, pt_to_px,   # noqa: E402
+                    CHART_KINDS, CHART_RENDER_MODES, CONTAINER_TYPES,
+                    NON_TEXT_KINDS, SHAPE_NAMES, draw_order, parse_hex_color, parse_line_style)
+from report_state import _resolve_src  # noqa: E402
+from PIL import Image
 
 # ALPHA/BETA（墨宽→字号的反解系数）随 ⑤ 一起删除：⑤ 的输入 ref_ink_w 全库无人写，
 # 判据从未触发，常量成了孤儿（2026-11-08）。字号口径见 style.size_from_ink（extract 侧）。
@@ -47,7 +52,7 @@ def role_of(eid: str) -> str:
     return "other"
 
 
-HANG_PUNCT = "”？。、，”"       # 行尾可悬挂出框的句读标点（PowerPoint 允许 ~0.5em）
+HANG_PUNCT = "”？。、，）》】！；"  # 行尾可悬挂出框的句读标点（PowerPoint 允许 ~0.5em）
 HANG_EM = 0.5
 
 
@@ -71,6 +76,104 @@ def size_of(el) -> float | None:
         return float((el or {})["size_pt"])
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def _text_paint_box(el: dict, dpi: float) -> list[float]:
+    """Conservative horizontal estimate of the glyph span, without unused frame width."""
+    x0, y0, x1, y1 = box_of(el)
+    size = size_of(el)
+    weight = style.resolve_weight(el.get("weight", el.get("bold", False)))
+    rotation = _rotation(el)
+    try:
+        lines = style.text_lines(el)
+        spacing = float(el.get("letter_spacing_pt") or 0)
+        widths = [sum(
+            (style.sum_adv(run["text"], style.resolve_weight(run.get("weight", weight)))
+             + 0.33 * sum(ch.isspace() for ch in run["text"]))
+            * pt_to_px(float(run.get("size_pt", size)), dpi)
+            + len(run["text"]) * pt_to_px(max(0, spacing), dpi)
+            for run in line) for line in lines]
+        line_sizes = [max(float(run.get("size_pt", size)) for run in line) for line in lines]
+    except (KeyError, TypeError, ValueError):
+        return [x0, y0, x1, y1]
+    # Allow for font bearing, run metrics and sub-pixel position.
+    max_size = max(line_sizes)
+    frame_width = (x1 - x0) * BOX_PAD_RATIO + pt_to_px(size * BOX_PAD_EM, dpi)
+    width = min(frame_width, max(widths) * 1.04 + pt_to_px(max_size * 0.25, dpi))
+    line_span = pt_to_px(sum(line_sizes) * LINE_EM, dpi)
+    if line_span > y1 - y0:
+        margin = (line_span - (y1 - y0)) / 2
+        y0 -= margin
+        y1 += margin
+    centered = str(el.get("align")).lower() == "center"
+    if centered:
+        center = (x0 + x1) / 2
+        paint = [center - width / 2, y0, center + width / 2, y1]
+    else:
+        paint = [x0, y0, x0 + width, y1]
+    if rotation:
+        # Use the rotated frame bounds as a conservative fallback.
+        left = x0 - (frame_width - (x1 - x0)) / 2 if centered else x0
+        return _rotated_box([left, y0, left + frame_width, y1], rotation)
+    return paint
+
+
+def _rotation(el: dict) -> float:
+    try:
+        return float(el.get("rotation") or 0) % 360
+    except (TypeError, ValueError):
+        return 0  # build reports malformed rotation
+
+
+def _rotated_box(box: list[float], rotation) -> list[float]:
+    """Axis-aligned bounds of a centered rotation."""
+    x0, y0, x1, y1 = box
+    theta = math.radians(float(rotation))
+    c, s = abs(math.cos(theta)), abs(math.sin(theta))
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    half_w, half_h = (x1 - x0) / 2, (y1 - y0) / 2
+    w, h = c * half_w + s * half_h, s * half_w + c * half_h
+    return [cx - w, cy - h, cx + w, cy + h]
+
+
+def _overlap(a, b) -> list[float]:
+    return [max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])]
+
+
+def _area(box) -> float:
+    return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+
+
+def _visible_overlap(text_box, asset, spec_dir: Path, alpha_cache: dict) -> bool:
+    box = box_of(asset)
+    rotation = _rotation(asset)
+    hit = _overlap(text_box, _rotated_box(box, rotation) if rotation else box)
+    if _area(hit) <= 1:
+        return False
+    # A rotated picture's bounding box is conservative. Do not assume its alpha
+    # is located at the unrotated coordinates.
+    if rotation:
+        return True
+    p = _resolve_src(spec_dir, asset.get("src"))
+    if p is not None and p not in alpha_cache:
+        try:
+            with Image.open(p) as im:
+                alpha_cache[p] = im.convert("RGBA").getchannel("A")
+        except OSError:
+            alpha_cache[p] = None  # asset gate reports an unreadable file
+    alpha = alpha_cache.get(p)
+    if alpha is not None:
+        x0, y0, x1, y1 = box
+        sx, sy = alpha.width / (x1 - x0), alpha.height / (y1 - y0)
+        left, top, right, bottom = hit
+        crop = alpha.crop((math.floor((left - x0) * sx), math.floor((top - y0) * sy),
+                           math.ceil((right - x0) * sx), math.ceil((bottom - y0) * sy)))
+        return crop.getextrema()[1] > 8
+    if asset.get("mask") == "rectmask":
+        # Until the raster exists, only trust an explicit full exclusion.
+        if any(_overlap(hit, r) == hit for r in asset.get("mask_rects") or []):
+            return False
+    return True
 
 
 def layer_groups(els) -> tuple[list[tuple[tuple[str, int], list[list[dict]]]], list[str]]:
@@ -158,15 +261,28 @@ def overflow_of(el, dpi: float) -> dict | None:
     weight = style.resolve_weight(el.get("weight", el.get("bold", False)))
     pxpt = pt_to_px(1.0, dpi)
     x0, _y0, x1, _y1 = box
-    have = (x1 - x0) * BOX_PAD_RATIO + BOX_PAD_EM * size * pxpt
+    if _rotation(el):
+        # 旋转竖排框（如纵轴标题 90°/270°）在 LibreOffice/PPT 中字宽余量更紧，不给 +6% 宽放
+        have = (x1 - x0) * 0.96
+    else:
+        have = (x1 - x0) * BOX_PAD_RATIO + BOX_PAD_EM * size * pxpt
     worst_line, worst_need, worst_adv = "", 0.0, 0.0
-    for line in txt.split("\n"):
-        adv = style.sum_adv(line, weight)
-        need = adv * pxpt * size
+    try:
+        lines = style.text_lines(el)
+    except ValueError:
+        return None   # 必填检查单独报告无效 runs
+    for segments in lines:
+        line = "".join(r["text"] for r in segments)
+        need = sum(
+            style.sum_adv(r["text"], style.resolve_weight(r.get("weight", weight)))
+            * pxpt * r.get("size_pt", size)
+            for r in segments
+        )
+        adv = need / (pxpt * size)
         # 标点悬挂：行尾是句读标点时 PowerPoint 允许它出框，不扣会把正常块判成溢出
         # （实测 t_c2b 以 “”” 结尾，need 394.7px / 可用 384.5px，扣 0.5em 后 376.7px 才合理）。
         if line and line[-1] in HANG_PUNCT:
-            need -= HANG_EM * size * pxpt
+            need -= HANG_EM * segments[-1].get("size_pt", size) * pxpt
         if need > worst_need:
             worst_line, worst_need, worst_adv = line, need, adv
     if worst_adv <= 0:            # 空行 / 全空白：没有可溢出的字
@@ -174,15 +290,17 @@ def overflow_of(el, dpi: float) -> dict | None:
     if worst_need <= have * 1.02:
         return None
     adv_eff = worst_need / (pxpt * size)
-    denom = adv_eff - BOX_PAD_EM
     box_w = x1 - x0
-    bound = (BOX_PAD_RATIO * box_w / (pxpt * denom)) if denom > 1e-6 else None
+    if _rotation(el):
+        bound = (0.96 * box_w / (pxpt * adv_eff)) if adv_eff > 1e-6 and "runs" not in el else None
+    else:
+        denom = adv_eff - BOX_PAD_EM
+        bound = (BOX_PAD_RATIO * box_w / (pxpt * denom)) if denom > 1e-6 and "runs" not in el else None
     return {"line": worst_line, "need": worst_need, "have": have, "adv": worst_adv,
             "adv_eff": adv_eff, "bound": bound, "size": size, "box_w": box_w,
             "weight": weight}
 
 
-HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 BARE_KEYS = {"size_pt": "字号", "radius_px": "圆角"}
 
 
@@ -211,10 +329,12 @@ def bare_literals(view: dict) -> list[dict]:
         except ValueError:
             return False
 
+    COLOR_KEYS = {"color", "fill", "border_color", "bg_color", "duo_fg", "gradient", "col_fills", "row_fills"}
+
     def walk(node, where, key_hint=None):
         if isinstance(node, dict):
             for k, v in node.items():
-                if is_color(v):
+                if k in COLOR_KEYS and is_color(v):
                     out.append({"where": f"{where}.{k}", "kind": "颜色", "value": v})
                 elif (k in BARE_KEYS and isinstance(v, (int, float)) and not isinstance(v, bool)
                       and where.rsplit(".", 1)[-1] != "glow"):   # glow.radius_px 是柔光半径，不是圆角
@@ -222,11 +342,8 @@ def bare_literals(view: dict) -> list[dict]:
                 else:
                     walk(v, f"{where}.{k}", k)
         elif isinstance(node, list):
-            # **list 分支必须也判颜色**：`gradient: ["#FEE5E7", …]` 全是裸值，
-            # 第一版在这里只递归不判定，于是 9 页共 201 处渐变色一处都没数到——
-            # 46 页报"裸值 0"就是这个假象。
             for i, v in enumerate(node):
-                if is_color(v):
+                if key_hint in COLOR_KEYS and is_color(v):
                     out.append({"where": f"{where}[{i}]", "kind": "颜色", "value": v})
                 else:
                     walk(v, f"{where}[{i}]", key_hint)
@@ -300,22 +417,20 @@ def main() -> int:
     # 于是 measurable=[] —— 整个 46 页的这几项**一次都没跑，却打印 PASS**。静默跳过比判红更坏。
     # 所以：有 token 就再取一份展开视图专门喂数值检查；展不开就**大声说跳过**，不许假装验过。
     numeric = spec
+    token_expand_err = None
     if specmerge._has_token(spec):
         try:
             numeric = specmerge.load_merged(a.spec, quiet=True, expand=True)
         except Exception as exc:
-            print(f"  WARN token 未展开（{exc}）——溢出/出界/压图三项对 token 化的块**未检查**")
+            token_expand_err = f"token 展开失败：{exc}"
 
-    # 显式豁免：装饰层压文字但被 z 序盖住，是合法设计。asset_guard 早就允许 covers_text，
-    # 这里不认就会自相矛盾——同一条设计资产守说可以、spec_lint 说不行，最后只能缩框留瑕疵。
-    # 两处必须用同一个条件：covers_text + inventory 里有 locked_reason。
-    import json as _json
-    from pathlib import Path as _Path
+    # 实际位于文字上方的有意遮盖仍须记录两项豁免字段。
     locked = {}
-    inv_p = _Path(a.spec).parent / "inventory.json"
+    spec_dir = Path(a.spec).resolve().parent
+    inv_p = spec_dir / "inventory.json"
     if inv_p.exists():
         try:
-            for it in (_json.loads(inv_p.read_text(encoding="utf-8")).get("items") or []):
+            for it in (json.loads(inv_p.read_text(encoding="utf-8")).get("items") or []):
                 if it.get("locked") and str(it.get("locked_reason") or "").strip():
                     locked[it["id"]] = it["locked_reason"]
         except Exception:
@@ -326,12 +441,47 @@ def main() -> int:
     # 时 spec_lint/gates 双双 rc=0，build 却 KeyError traceback）。
     els = list(numeric.get("elements") or [])
     all_els = els
-    containers = [c for c in numeric.get("containers", []) if c.get("bbox")]
-    # extract 的素材候选（review 且无 src）不参与检查：build 根本不画它们
-    assets = [s for s in numeric.get("assets", []) if s.get("bbox") and not (s.get("review") and not s.get("src"))]
+    raw_containers = list(numeric.get("containers") or [])
+    raw_assets = [s for s in (numeric.get("assets") or []) if not (s.get("review") and not s.get("src"))]
+    containers = [c for c in raw_containers if box_of(c) is not None]
+    assets = [s for s in raw_assets if box_of(s) is not None]
     canvas = spec.get("canvas") or {}
     problems: list[str] = []
     warns: list[str] = []
+    if token_expand_err:
+        problems.append(token_expand_err)
+    for c in raw_containers:
+        cid = c.get("id", "?")
+        if c.get("shape") == "freeform" and len(c.get("points") or []) < 3:
+            problems.append(f"容器 {cid}：freeform 至少需要 3 个 points")
+        elif box_of(c) is None:
+            problems.append(f"容器缺有效 bbox：{cid}")
+        ctype = str(c.get("type") or "")
+        if ctype == "table":
+            if c.get("size_pt") is None:
+                problems.append(f"表格缺 size_pt：{cid}")
+            if not c.get("rows") or not c.get("cols") or not isinstance(c.get("cells"), list):
+                problems.append(f"表格缺 rows/cols/cells：{cid}")
+        elif ctype == "chart":
+            if c.get("size_pt") is None:
+                problems.append(f"图表缺 size_pt：{cid}")
+            ck = str(c.get("kind") or "").strip().lower()
+            if ck not in CHART_KINDS:
+                problems.append(f"图表 {cid} kind={ck!r} 不在白名单 {sorted(CHART_KINDS)}")
+            rm = str(c.get("render_mode") or "native").strip().lower()
+            if rm not in CHART_RENDER_MODES:
+                problems.append(f"图表 {cid} render_mode={rm!r} 不在白名单 {sorted(CHART_RENDER_MODES)}")
+            if ck == "scatter":
+                if not c.get("series"):
+                    problems.append(f"散点/气泡图缺 series：{cid}")
+            elif ck in CHART_KINDS:
+                if not c.get("categories"):
+                    problems.append(f"图表缺 categories：{cid}")
+                if not c.get("series") and c.get("values") is None:
+                    problems.append(f"图表缺 series 或 values：{cid}")
+    for s in raw_assets:
+        if box_of(s) is None:
+            problems.append(f"素材缺有效 bbox：{s.get('id', '?')}")
 
     # ① 必填字段
     #    bbox：所有元素（画什么都需要位置）
@@ -355,10 +505,15 @@ def main() -> int:
         if not str(e.get("text") or "").strip():
             problems.append(f"缺字段 text（空）: {e.get('id')}"
                             "—— elements 段的每个元素 build 都当文字画，缺 text 会 KeyError")
+        elif "runs" in e:
+            try:
+                style.text_lines(e)
+            except ValueError as exc:
+                problems.append(f"{e.get('id')}: {exc}")
         for k in ("size_pt", "color"):
             if e.get(k) in (None, ""):
                 problems.append(f"缺字段 {k}: {e.get('id')}")
-        if e.get("weight") in (None, ""):
+        if e.get("weight") in (None, "") and not isinstance(e.get("bold"), bool):
             warns.append(f"缺 weight（build 会取默认 regular）：{e.get('id')}")
         # elements 段的 `shape` **不生效**：build 按段位派发，这段一律 add_text。
         # 不判死是对的（不生效的东西不判死），但**必须出声**——静默失效的字段会让人
@@ -366,6 +521,13 @@ def main() -> int:
         if e.get("shape") is not None:
             warns.append(f"{e.get('id')}: elements 段的 shape={e.get('shape')!r} 不生效"
                          f"（该段一律按文字画）；形状/表格请写进 containers 或 type:'table'")
+        if e.get("letter_spacing_pt") is not None:
+            try:
+                _spc = float(e["letter_spacing_pt"])
+                if _spc < -0.8 or _spc > 2.0:
+                    problems.append(f"{e.get('id')}: letter_spacing_pt={_spc:g} 超出安全范围 [-0.8, 2.0]pt（防止跨平台字距失真）")
+            except (TypeError, ValueError):
+                problems.append(f"{e.get('id')}: letter_spacing_pt={e['letter_spacing_pt']!r} 不是数字")
 
     # ①b containers 段的 shape 值白名单（2026-11-09）
     # 为什么必须有：build 对不认识的 shape **静默兜底 rounded_rect**（SKILL 自己写着
@@ -374,11 +536,15 @@ def main() -> int:
     # spec_lint 不能 import build：那会把 pptx/PIL 拖进 lint 层）。
     for c in containers:
         shp = str(c.get("shape") or "").strip()
+        ctype = str(c.get("type") or "").strip()
         if not shp:
+            if ctype and ctype not in CONTAINER_TYPES:
+                problems.append(f"{c.get('id')}: 容器形状字段应为 'shape' 而非 'type'（当前 type={ctype!r}，"
+                                f"build 只认 shape 或 type∈{sorted(CONTAINER_TYPES)}）")
             continue
-        if shp == "table":
-            problems.append(f"{c.get('id')}: shape='table' —— table 是 type 不是 shape；"
-                            f"要画表格请写 type:'table'（否则会被兜底成圆角矩形）")
+        if shp in ("table", "chart"):
+            problems.append(f"{c.get('id')}: shape={shp!r} —— {shp} 是 type 不是 shape；"
+                            f"请写 type:{shp!r}（否则会被兜底成圆角矩形）")
         elif shp not in SHAPE_NAMES:
             problems.append(f"{c.get('id')}: shape={shp!r} 不在白名单 {sorted(SHAPE_NAMES)}"
                             f"（build 会静默兜底 rounded_rect，见 SKILL §1）")
@@ -409,7 +575,7 @@ def main() -> int:
         if s.get("src") and not s.get("mask") and short <= 140:
             problems.append(
                 f"小素材未声明掩膜：{s['id']}（短边 {short:.0f}px）——"
-                f"小图标/圆盘直接铺矩形裁片会露方边，须给 mask=circle 或 chroma")
+                f"小图标/圆盘直接铺矩形裁片会露方边，须显式声明 mask（如 flat/duotone/chroma/cutout，勿对可拆层圆底套用 circle）")
         if s.get("mask") == "circle" and not s.get("circle"):
             problems.append(f"mask=circle 但缺 circle:[cx,cy,r]：{s['id']}")
         if s.get("mask") == "circle" and s.get("circle"):
@@ -438,14 +604,17 @@ def main() -> int:
     #    变小"，实测对 page06 的 t_c3a 偏保守 1.7%（报 14.2pt，真解 14.44pt）。
     dpi = float((spec.get("canvas") or {}).get("dpi") or DPI_DEFAULT)
     for e in measurable:          # 缺 bbox/size_pt 的元素已在 ① 报错，这里跳过免得崩
+        if e.get("skip") is True or e.get("_symbol"):
+            continue
         over = overflow_of(e, dpi)
         if over is None:
             continue
-        bound = "—" if over["bound"] is None else f"{over['bound']:.1f}pt"
+        advice = ("调整混合样式字号或加宽文本框" if over["bound"] is None
+                  else f"字号上限约 {over['bound']:.1f}pt")
         problems.append(
             f"溢出风险 {e['id']}：{over['line'][:10]} 需 {over['need']:.0f}px > "
             f"可用 {over['have']:.0f}px，该行会换行"
-            f"（上限约 {bound}，weight={over['weight']}）")
+            f"（{advice}，weight={over['weight']}）")
 
     # ⑤ 已删（2026-11-08）：原「字号与墨宽不符」用 ALPHA/BETA 从墨宽反解字号，
     # 而墨宽比字号系统性偏窄 4~7%（SKILL §5 已写），凡手改过字号的元素必然误报，
@@ -456,33 +625,46 @@ def main() -> int:
     ch = int(canvas.get("h_px", 0))
     if cw and ch:
         for el in measurable + containers + assets:   # 缺 bbox 的已在 ① 报过
+            if el.get("skip") is True or el.get("_symbol"):
+                continue
             x0, y0, x1, y1 = box_of(el) or [float(v) for v in el["bbox"]]
+            if el.get("shape") != "line" and (x1 <= x0 or y1 <= y0):
+                problems.append(f"非法 bbox（宽或高 <=0）：{el['id']} {el['bbox']}")
+                continue
+            if el.get("shape") == "line":
+                dx, dy = abs(x1 - x0), abs(y1 - y0)
+                if dx == 0 and dy == 0:
+                    problems.append(f"line 长度为 0：{el['id']} {el['bbox']}")
+                elif min(dx, dy) > 2.0 and (min(dx, dy) / max(dx, dy) < 0.15) and not el.get("rotation") and not el.get("allow_diagonal"):
+                    problems.append(f"疑似歪斜线条（水平/垂直线请对齐端点；若确需微斜请写 allow_diagonal: true）：{el['id']} dx={dx:.1f} dy={dy:.1f}")
             if x0 < 0 or y0 < 0 or x1 > cw or y1 > ch:
                 problems.append(f"出界：{el['id']} {el['bbox']}（画布 {cw}x{ch}）")
+        alpha_cache = {}
+        layers = {}
+        for section, objects in (("containers", containers), ("elements", measurable), ("assets", assets)):
+            for el in objects:
+                try:
+                    layer = draw_order(section, el)
+                    if not math.isfinite(layer[0]):
+                        raise ValueError
+                    layers[id(el)] = layer
+                except (TypeError, ValueError):
+                    problems.append(f"{el['id']}: z_index 必须是有限数字")
         for t in measurable:
+            layer = layers.get(id(t))
+            if t.get("skip") is True or layer is None:
+                continue
+            text_box = _text_paint_box(t, dpi)
             for s in assets:
-                ax0, ay0, ax1, ay1 = box_of(t)
-                bx0, by0, bx1, by1 = [float(v) for v in s["bbox"]]
-                if ax1 <= bx0 or bx1 <= ax0 or ay1 <= by0 or by1 <= ay0:
+                if layers.get(id(s), layer) <= layer:
                     continue
-                # rectmask 的排除矩形里 α=0：那块像素根本不会盖住文字，
-                # 所以判"压字"要按**有效覆盖**算，而不是两个矩形相交。
-                # 只放行完全落在排除矩形内的相交部分；剩一点没盖住就仍然报。
-                rest = (min(ax1, bx1) - max(ax0, bx0)) * (min(ay1, by1) - max(ay0, by0))
-                for r in (s.get("mask_rects") or []) if s.get("mask") == "rectmask" else []:
-                    rx0, ry0, rx1, ry1 = [float(v) for v in r]
-                    ow = min(ax1, bx1, rx1) - max(ax0, bx0, rx0)
-                    oh = min(ay1, by1, ry1) - max(ay0, by0, ry0)
-                    if ow > 0 and oh > 0:
-                        rest -= ow * oh
-                if rest > 1.0:
-                    if s.get("covers_text") and s["id"] in locked:
-                        warns.append(f"文字压图已豁免：{t['id']} × {s['id']}"
-                                     f"（{locked[s['id']][:24]}）")
-                        continue
-                    problems.append(f"文字压图：{t['id']} × {s['id']} —— 改 z 序或挪框，"
-                                    f"或给 {s['id']} 加 covers_text:true 并在 inventory 里 locked+locked_reason"
-                                    + ("（已扣排除矩形，仍重叠 %d px²）" % int(rest) if s.get('mask') == 'rectmask' else ""))
+                if not _visible_overlap(text_box, s, spec_dir, alpha_cache):
+                    continue
+                if s.get("covers_text") and s["id"] in locked:
+                    warns.append(f"文字压图已豁免：{t['id']} × {s['id']}（{locked[s['id']][:24]}）")
+                    continue
+                problems.append(f"文字压图：{t['id']} × {s['id']} —— 将图片下移到文字层以下，"
+                                f"移开可见区域，或给有意遮盖的素材记录 covers_text 和 locked_reason")
 
     # ⑤ line 里的键必须是实现认识的：拼错（width_px / line_width）不会报错，
     # 只会静默失效——width_pt 就是这么失效了整整几轮。
@@ -527,6 +709,19 @@ def main() -> int:
             _chk_color(el.get("id"), "fill", el["fill"])
         for _i, _c in enumerate(el.get("gradient") or []):
             _chk_color(el.get("id"), f"gradient[{_i}]", _c)
+        for _i, _c in enumerate(el.get("colors") or []):
+            _chk_color(el.get("id"), f"colors[{_i}]", _c)
+        if str(el.get("type") or "") == "chart":
+            for _ck in ("bar_color", "line_color", "threshold_color", "text_color",
+                        "grid_color", "title_color", "hole_fill"):
+                if el.get(_ck) is not None:
+                    _chk_color(el.get("id"), _ck, el[_ck])
+            for _si, _s in enumerate(el.get("series") or []):
+                if isinstance(_s, dict) and _s.get("color") is not None:
+                    _chk_color(el.get("id"), f"series[{_si}].color", _s["color"])
+            for _ri, _rl in enumerate(el.get("reference_lines") or []):
+                if isinstance(_rl, dict) and _rl.get("color") is not None:
+                    _chk_color(el.get("id"), f"reference_lines[{_ri}].color", _rl["color"])
         _ln = el.get("line")
         if isinstance(_ln, dict) and _ln.get("color") is not None:
             _chk_color(el.get("id"), "line.color", _ln["color"])

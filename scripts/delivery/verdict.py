@@ -139,7 +139,7 @@ def collect(*, look: dict | None = None, renders: bool = False,
         "text_ok": bool(text_ok),
         "text_is_text": bool(text_is_text),
         "in_canvas": bool(in_canvas),
-        "no_missing": bool(presence_ok),
+        "no_missing": bool(presence_ok) and (not look_ev or "image_present" not in tags),
         "renders": bool(renders),
         "source": source,
     }
@@ -174,7 +174,6 @@ def line(v: dict) -> str:
 #      报「有」不等于报「对」）
 #   ② 某道闸没跑完（崩掉的闸不产出 false，它产出一个 error 阶段；布尔里没有这一态）
 # 只要交付决策读布尔、不读这里，就会把残页发出去。
-DELIVERABLE_VALUES = ("ready", "rework", "reject")
 
 
 def deliverable_of(state: str, to_fix, checks: dict | None = None) -> tuple[str, list[str]]:

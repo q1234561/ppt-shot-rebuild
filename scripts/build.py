@@ -26,7 +26,8 @@ from pptx.util import Emu, Inches, Pt
 
 import style
 import specmerge
-from consts import LINE_EM, parse_hex_color, parse_line_style
+import charts
+from consts import CONTAINER_TYPES, LINE_EM, draw_order, parse_hex_color, parse_line_style
 
 # 内置表样式 "No Style, No Grid"：显式指定它 = 0 条框线 + 0 隔行底色。
 # 为什么需要它（实测，见 add_table 注释）：`tblPr` 缺 `tableStyleId` 时会回落到
@@ -41,12 +42,29 @@ SHAPES = {
     "right_arrow": MSO_SHAPE.RIGHT_ARROW,
     "left_arrow": MSO_SHAPE.LEFT_ARROW,
     "diamond": MSO_SHAPE.DIAMOND,
+    "parallelogram": MSO_SHAPE.PARALLELOGRAM,
+    "trapezoid": MSO_SHAPE.TRAPEZOID,
+    "donut": MSO_SHAPE.DONUT,
+    "block_arc": MSO_SHAPE.BLOCK_ARC,
+    "pie": MSO_SHAPE.PIE,
+    "triangle": MSO_SHAPE.ISOSCELES_TRIANGLE,
+    "pentagon": MSO_SHAPE.PENTAGON,
+    "hexagon": MSO_SHAPE.HEXAGON,
+    "up_arrow": MSO_SHAPE.UP_ARROW,
+    "down_arrow": MSO_SHAPE.DOWN_ARROW,
+    "left_brace": MSO_SHAPE.LEFT_BRACE,
+    "right_brace": MSO_SHAPE.RIGHT_BRACE,
+    "callout": MSO_SHAPE.ROUNDED_RECTANGULAR_CALLOUT,
 }
 
 
-def _set_alpha(color_el, alpha_pct: float) -> None:
+def _set_alpha(color_el, alpha_val: float) -> None:
+    v = float(alpha_val)
+    # 兼容 0~1（与 glow/shadow 口径一致）及历史 1~100 百分比
+    val = int(round(v * 100000)) if 0.0 <= v <= 1.0 else int(round(v * 1000))
+    val = max(0, min(100000, val))
     a = etree.SubElement(color_el, qn("a:alpha"))
-    a.set("val", str(int(alpha_pct * 1000)))
+    a.set("val", str(val))
 
 
 def _hex6(value, what: str = "颜色") -> str:
@@ -94,7 +112,7 @@ def _set_id_attr(sp, eid: str) -> None:
         found[0].set("title", eid)
 
 
-def _style_run(run, size_pt: float, weight: str, hexcolor: str):
+def _style_run(run, size_pt: float, weight: str, hexcolor: str, font_family: str | None = None):
     """给一个 run 写字形三件套 + 东亚字体，返回它的 `a:rPr`。**文字框与表格单元格共用一份**。
 
     逐行抄自 add_text 原来的内联写法（顺序一致，产物逐字节不变）：字号 → 字重 → 字体
@@ -103,7 +121,7 @@ def _style_run(run, size_pt: float, weight: str, hexcolor: str):
     返回 rPr 是因为 add_text 还要在它上面写字距（`@spc`），不能只当副作用函数用。
     """
     run.font.size = Pt(size_pt)
-    typeface = style.FONT_TYPEFACE[weight]
+    typeface = style.resolve_typeface(weight, font_family)
     run.font.bold = (weight == "bold")
     run.font.name = typeface
     run.font.color.rgb = RGBColor.from_string(hexcolor)
@@ -130,6 +148,23 @@ def apply_rotation(sp, el: dict) -> None:
     except (TypeError, ValueError):
         raise SystemExit(f"REFUSED: {el.get('id')} 的 rotation={rot!r} 不是数字（单位：度，0~360）")
     sp.rotation = deg % 360.0
+
+
+def apply_flip(sp, el: dict) -> None:
+    """spec 的 `flip_v` / `flip_h`（布尔）→ `a:xfrm@flipV` / `@flipH`（只翻几何，不反转渐变）。"""
+    fv, fh = bool(el.get("flip_v")), bool(el.get("flip_h"))
+    if not fv and not fh:
+        return
+    spPr = sp._element.find(qn("p:spPr"))
+    if spPr is None:
+        return
+    xfrm = spPr.find(qn("a:xfrm"))
+    if xfrm is None:
+        return
+    if fv:
+        xfrm.set("flipV", "1")
+    if fh:
+        xfrm.set("flipH", "1")
 
 
 def _line_cfg(el: dict) -> dict:
@@ -190,27 +225,6 @@ def set_line(sp, cfg: dict, eid: str = "line") -> None:
         node.set("len", st[side]["len"])
 
 
-
-def _write_gradfill(gf, colors, poss=None, angle=90.0) -> None:
-    """把任意 a:gradFill 重写成 N 档（N>=2）。形状与 slide background 共用这一份。"""
-    old = gf.find(qn("a:gsLst"))
-    if old is not None:
-        gf.remove(old)
-    gsLst = etree.Element(qn("a:gsLst"))
-    n = len(colors)
-    for i, hexv in enumerate(colors):
-        pos = float(poss[i]) if (poss and i < len(poss)) else (i / (n - 1))
-        gs = etree.SubElement(gsLst, qn("a:gs"))
-        gs.set("pos", str(int(round(max(0.0, min(1.0, pos)) * 100000))))
-        clr = etree.SubElement(gs, qn("a:srgbClr"))
-        clr.set("val", hexv)
-    gf.insert(0, gsLst)
-    # 角度同样要翻符号（见形状分支的实测记录）
-    lin = gf.find(qn("a:lin"))
-    if lin is None:
-        lin = etree.SubElement(gf, qn("a:lin"))
-    lin.set("ang", str(int(round(((360.0 - float(angle)) % 360.0) * 60000))))
-    lin.set("scaled", "0")
 
 def _write_gradient_stops(sp, colors, poss=None, angle=90.0) -> None:
     """把 gradFill 的 gsLst 重写成 N 档（N≥3）。
@@ -274,9 +288,9 @@ def main() -> int:
             raise SystemExit(f"REFUSED: plan 不可用（{_rs.describe(_rd)}）{'：' + head if head else ''}")
 
     cv = spec["canvas"]
-    dpi = cv["dpi"]
-    W_in = cv["width_in"]
-    H_in = cv["height_in"]
+    dpi = float(cv.get("dpi") or 125.4)
+    W_in = float(cv["w_px"]) / dpi if cv.get("w_px") else float(cv["width_in"])
+    H_in = float(cv["h_px"]) / dpi if cv.get("h_px") else float(cv["height_in"])
 
     # elements 段一律走 add_text，而 add_text 无条件读 el["text"]：缺 text 时会在建了一半
     # 形状之后 KeyError traceback，只留下一个半成品 pptx（2026-11-08 第二轮 QA 实测，
@@ -287,12 +301,23 @@ def main() -> int:
         raise SystemExit(f"REFUSED: elements 段里 {len(_notext)} 个元素没有 text："
                          f"{', '.join(_notext[:8])}——build 对 elements 段一律 add_text，"
                          f"缺 text 无法绘制（spec_lint 的 ① 必填检查会报同一件事）")
+    for el in spec.get("elements") or []:
+        if "runs" in el:
+            try:
+                style.text_lines(el)
+            except ValueError as exc:
+                raise SystemExit(f"REFUSED: {el['id']}: {exc}") from exc
 
     # 字号**不许有默认值**：旧实现缺 size_pt 时静默画成 14pt（表格）或 18pt（文字），
     # 两处还不一样——产物里因此会出现一个谁都没声明过的字号，且没有检查能发现它。
     # 这里一次性点名**所有**缺字号的块（不是只报第一个），进门就拒，不留半成品。
-    _nosize = [str(e.get("id")) for e in (spec.get("elements") or [])
-               if str(e.get("type")) in ("text", "table") and e.get("size_pt") is None]
+    _nosize = [
+        str(e.get("id")) for e in (spec.get("elements") or [])
+        if not e.get("skip") and not e.get("_symbol") and e.get("size_pt") is None
+    ] + [
+        str(c.get("id")) for c in (spec.get("containers") or [])
+        if not c.get("skip") and str(c.get("type")) in CONTAINER_TYPES and c.get("size_pt") is None
+    ]
     if _nosize:
         raise SystemExit(f"REFUSED: {len(_nosize)} 个块没有 size_pt：{', '.join(_nosize)}"
                          f"——字号必须由 spec / override 给出，不许默认"
@@ -436,6 +461,14 @@ def main() -> int:
         color = _hex6(el.get("color", "#000000"), f"{el['id']} 的 color")
         header = bool(el.get("header"))
         pad = el.get("pad_px")
+        _align_map = {"left": PP_ALIGN.LEFT, "center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT}
+        _valign_map = {"top": MSO_ANCHOR.TOP, "middle": MSO_ANCHOR.MIDDLE, "bottom": MSO_ANCHOR.BOTTOM}
+        col_fills = el.get("col_fills") or []
+        row_fills = el.get("row_fills") or []
+        col_aligns = el.get("col_aligns") or []
+        tbl_fill = el.get("fill")
+        tbl_align = el.get("align")
+        tbl_valign = el.get("valign")
         for r in range(rows):
             for c in range(cols):
                 cell = tbl.cell(r, c)
@@ -445,23 +478,52 @@ def main() -> int:
                     csize = float(raw.get("size_pt", size_pt))
                     ccolor = _hex6(raw.get("color", color), f"{el['id']} 单元格颜色")
                     cbold = raw.get("bold")
+                    cfill = raw.get("fill")
+                    calign = raw.get("align")
+                    cvalign = raw.get("valign")
                 else:
                     txt = "" if raw is None else str(raw)
                     csize, ccolor, cbold = size_pt, color, None
-                if cbold is None:
-                    cbold = header and r == 0          # header:true 只作用于首行
-                weight = style.resolve_weight(
-                    cbold if cbold is not None else el.get("weight", False))
+                    cfill, calign, cvalign = None, None, None
+                if cfill is None and r < len(row_fills) and row_fills[r]:
+                    cfill = row_fills[r]
+                if cfill is None and c < len(col_fills) and col_fills[c]:
+                    cfill = col_fills[c]
+                if cfill is None and tbl_fill:
+                    cfill = tbl_fill
+                if cfill and str(cfill).lower() != "none":
+                    cell.fill.solid()
+                    cell.fill.fore_color.rgb = RGBColor.from_string(
+                        _hex6(cfill, f"{el['id']} 单元格底色"))
+                if calign is None and c < len(col_aligns) and col_aligns[c]:
+                    calign = col_aligns[c]
+                if calign is None:
+                    calign = tbl_align
+                if cvalign is None:
+                    cvalign = tbl_valign
+                cell_weight = raw.get("weight") if isinstance(raw, dict) else None
+                if cell_weight is not None:
+                    weight = style.resolve_weight(cell_weight)
+                elif cbold is not None:
+                    weight = style.resolve_weight(cbold)
+                elif header and r == 0:
+                    weight = "bold"                    # header:true 只作用于首行
+                else:
+                    weight = style.resolve_weight(el.get("weight", False))
                 if pad is not None:
                     cell.margin_left = cell.margin_right = P(pad)
                     cell.margin_top = cell.margin_bottom = P(pad)
                 tf = cell.text_frame
                 tf.word_wrap = True
+                if cvalign and str(cvalign).lower() in _valign_map:
+                    tf.vertical_anchor = _valign_map[str(cvalign).lower()]
                 for i, line in enumerate(txt.split("\n")):
                     para = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+                    if calign and str(calign).lower() in _align_map:
+                        para.alignment = _align_map[str(calign).lower()]
                     run = para.add_run()
                     run.text = line
-                    _style_run(run, csize, weight, ccolor)
+                    _style_run(run, csize, weight, ccolor, el.get("font") or spec.get("font"))
         for i, w in enumerate(el.get("col_w") or []):      # 像素，与 bbox 同一套单位
             if i < cols:
                 tbl.columns[i].width = P(float(w))
@@ -472,8 +534,11 @@ def main() -> int:
         return gf
 
     def add_shape(el):
-        if str(el.get("type")) == "table":
+        ctype = str(el.get("type") or "")
+        if ctype == "table":
             return add_table(el)      # 原生表格走自己的分支，不掉进预设形状兜底
+        if ctype == "chart":
+            return charts.add_chart(slide, el, dpi, spec.get("font"))
         if str(el.get("shape")) == "line":
             return add_line(el)       # D：连接线走自己的分支，不掉进预设形状兜底
         x0, y0, x1, y1 = el["bbox"]
@@ -492,6 +557,10 @@ def main() -> int:
             st = SHAPES.get(el.get("shape", "rounded_rect"), MSO_SHAPE.ROUNDED_RECTANGLE)
             sp = slide.shapes.add_shape(st, P(x0), P(y0), P(x1 - x0), P(y1 - y0))
         sp.shadow.inherit = False
+        if not el.get("shadow") and not el.get("glow"):
+            _eff_ref = sp._element.find(f"{qn('p:style')}/{qn('a:effectRef')}")
+            if _eff_ref is not None:
+                _eff_ref.set("idx", "0")
         grad = el.get("gradient")
         if grad:
             # 卡片/胶囊的上下渐变是原图立体感的主要来源，纯平涂一眼假。
@@ -500,7 +569,7 @@ def main() -> int:
             # 原样写进 srgbClr@val（实测写入 "GGG" 三个字符），渲染出来是怪色/黑且 rc=0。
             grad = [_hex6(c, f"gradient[{i}]") for i, c in enumerate(grad)]
             sp.fill.gradient()
-            if len(grad) > 2:
+            if len(grad) > 2 or el.get("gradient_pos"):
                 _write_gradient_stops(sp, grad, el.get("gradient_pos"),
                                       float(el.get("gradient_angle", 90)))
             else:
@@ -530,7 +599,7 @@ def main() -> int:
             set_line(sp, el["line"], str(el["id"]))
         else:
             sp.line.fill.background()
-        if st in (MSO_SHAPE.RIGHT_ARROW, MSO_SHAPE.LEFT_ARROW):
+        if st in (MSO_SHAPE.RIGHT_ARROW, MSO_SHAPE.LEFT_ARROW, MSO_SHAPE.UP_ARROW, MSO_SHAPE.DOWN_ARROW):
             # 箭头两档调整：adj[0]=尾高/总高，adj[1]=头长/总宽（DrawingML 原生语义）
             adj = el.get("adj")
             if adj:
@@ -539,11 +608,38 @@ def main() -> int:
                     sp.adjustments[1] = float(adj[1])
                 except Exception:
                     pass
+        elif st in (MSO_SHAPE.PARALLELOGRAM, MSO_SHAPE.TRAPEZOID, MSO_SHAPE.DONUT):
+            adj = el.get("adj")
+            if adj is not None:
+                try:
+                    v = float(adj[0]) if isinstance(adj, (list, tuple)) else float(adj)
+                    sp.adjustments[0] = max(0.0, min(0.5, v))
+                except Exception:
+                    pass
+        elif st in (MSO_SHAPE.BLOCK_ARC, MSO_SHAPE.PIE):
+            # 支持按原图实测精确指定起止角度（度，顺时针 0=3点/90=6点/180=9点/270=12点）与环宽比例
+            if el.get("start_deg") is not None or el.get("end_deg") is not None or el.get("thickness") is not None:
+                prst = sp._element.spPr.find(qn("a:prstGeom"))
+                if prst is not None:
+                    old_av = prst.find(qn("a:avLst"))
+                    if old_av is not None:
+                        prst.remove(old_av)
+                    avLst = etree.SubElement(prst, qn("a:avLst"))
+                    s_deg = float(el.get("start_deg", 180.0)) % 360.0
+                    e_deg = float(el.get("end_deg", 0.0)) % 360.0
+                    pairs = [("adj1", f"val {int(round(s_deg * 60000))}"), ("adj2", f"val {int(round(e_deg * 60000))}")]
+                    if st == MSO_SHAPE.BLOCK_ARC:
+                        th = max(0.02, min(0.5, float(el.get("thickness", 0.25))))
+                        pairs.append(("adj3", f"val {int(round(th * 100000))}"))
+                    for nm, fmla in pairs:
+                        gd = etree.SubElement(avLst, qn("a:gd"))
+                        gd.set("name", nm)
+                        gd.set("fmla", fmla)
         if el.get("shape") != "freeform" and st == MSO_SHAPE.ROUNDED_RECTANGLE:
             try:
                 if el.get("capsule"):
                     sp.adjustments[0] = 0.5
-                elif el.get("radius_px"):
+                elif el.get("radius_px") is not None:
                     w = x1 - x0
                     h = y1 - y0
                     sp.adjustments[0] = min(0.5, float(el["radius_px"]) / max(min(w, h), 1))
@@ -556,24 +652,30 @@ def main() -> int:
             _set_id_attr(sp, str(el["id"]))
         apply_effects(sp, el)
         apply_rotation(sp, el)
+        apply_flip(sp, el)
         return sp
 
     def add_text(el):
         x0, y0, x1, y1 = el["bbox"]
-        txt = el["text"]
-        lines = max(1, txt.count("\n") + 1)
+        lines = style.text_lines(el)
         size_pt = float(el["size_pt"])      # 必有：进门已校验，缺就 REFUSED（不再默认 18pt）
         # 框高稍微给足，避免 PowerPoint 判定溢出；anchor 居中后视觉中心不变
-        line_px = size_pt * dpi / 72.0 * LINE_EM
-        h_px = max(y1 - y0, line_px * lines) + size_pt * dpi / 72.0 * 0.34
+        line_sizes = [max(float(r.get("size_pt", size_pt)) for r in line) for line in lines]
+        ls_mul = float(el.get("line_spacing", 1.0) or 1.0)
+        eff_line_h = sum(line_sizes) * dpi / 72.0 * LINE_EM * (max(1.0, ls_mul) if len(lines) > 1 else 1.0)
+        h_px = max(y1 - y0, eff_line_h) + max(line_sizes) * dpi / 72.0 * 0.34
         cy = (y0 + y1) / 2
         top = cy - h_px / 2
         # 宽度：墨迹宽 + 左右各 3% 余量，防止换行
         w_px = (x1 - x0) * 1.06 + size_pt * dpi / 72.0 * 0.2
-        # 对齐：spec 的 align 决定段落对齐；居中时框必须绕墨迹中心对称展开，
-        # 否则 x0 固定 + 框变宽会把整段文字推向右边（2.0 之前这里写死 LEFT，居中的卡片文字全变左齐）
+        # 对齐：spec 的 align 决定段落对齐；居中绕中心展开，右对齐锚定右边界
         align = str(el.get("align", "left")).lower()
-        left_px = ((x0 + x1) / 2 - w_px / 2) if align == "center" else x0
+        if align == "center":
+            left_px = (x0 + x1) / 2 - w_px / 2
+        elif align == "right":
+            left_px = x1 - w_px
+        else:
+            left_px = x0
         box = slide.shapes.add_textbox(P(left_px), P(top), P(w_px), P(h_px))
         box.name = _shape_name(el)     # A：三处写入点同一条规则（形状 / 文字 / 图片）
         if box.name != str(el["id"]):
@@ -589,28 +691,29 @@ def main() -> int:
             tf.auto_size = None
         except Exception:
             pass
-        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        _va_map = {"top": MSO_ANCHOR.TOP, "middle": MSO_ANCHOR.MIDDLE, "bottom": MSO_ANCHOR.BOTTOM}
+        tf.vertical_anchor = _va_map.get(str(el.get("valign", "middle")).lower(), MSO_ANCHOR.MIDDLE)
         p = tf.paragraphs[0]
-        p.alignment = PP_ALIGN.CENTER if str(el.get("align", "left")).lower() == "center" else PP_ALIGN.LEFT
-        p.line_spacing = float(el.get("line_spacing", 1.0) or 1.0)
+        _al_map = {"center": PP_ALIGN.CENTER, "right": PP_ALIGN.RIGHT, "left": PP_ALIGN.LEFT}
+        p.alignment = _al_map.get(align, PP_ALIGN.LEFT)
+        p.line_spacing = ls_mul
         color = _hex6(el.get("color", "#000000"), f"{el['id']} 的 color")
-        for i, line in enumerate(txt.split("\n")):
+        default_weight = el.get("weight", el.get("bold", False))
+        spc = float(el.get("letter_spacing_pt", 0) or 0)
+        for i, line in enumerate(lines):
             para = p if i == 0 else tf.add_paragraph()
             if i:
                 para.alignment = p.alignment
                 para.line_spacing = float(el.get("line_spacing", 1.0) or 1.0)
-            run = para.add_run()
-            run.text = line
-            weight = style.resolve_weight(el.get("weight", el.get("bold", False)))
-            rPr = _style_run(run, size_pt, weight, color)
-            # 字距：a:rPr/@spc，单位 1/100 pt。只改字间，不改字形——所以它能吸收
-            # "宽度残余"而不牺牲字号
-            # 字距照用 spec 里的值：实测关掉它会让整块墨迹覆盖从 0.914 掉到 0.688
-            # （字距不只是"凑宽"，它让每个字对准参考位置）。harmony 档省的是收敛循环，
-            # 不是把字距清零——这条我一开始判断错了。
-            spc = float(el.get("letter_spacing_pt", 0) or 0)
-            if abs(spc) > 0.005:
-                rPr.set("spc", str(int(round(spc * 100))))
+            for segment in line:
+                run = para.add_run()
+                run.text = segment["text"]
+                weight = style.resolve_weight(segment.get("weight", default_weight))
+                run_color = _hex6(segment.get("color", color), f"{el['id']} 的 runs.color")
+                rPr = _style_run(run, float(segment.get("size_pt", size_pt)), weight, run_color,
+                                 segment.get("font") or el.get("font") or spec.get("font"))
+                if abs(spc) > 0.005:
+                    rPr.set("spc", str(int(round(spc * 100))))
         apply_rotation(box, el)
         return box
 
@@ -670,58 +773,21 @@ def main() -> int:
     # 槽位闸：环境与内容是两栏。
     #   环境栏（slide background）只收 solid / gradient；
     #   内容栏（shapes）不收全页容器（>90% 画布＝把环境画进内容层）。
-    canvas_area = float(cv["w_px"]) * float(cv["h_px"])
+    canvas_area = float(cv.get("w_px") or W_in * dpi) * float(cv.get("h_px") or H_in * dpi)
     for el in spec.get("containers", []):
         x0, y0, x1, y1 = el["bbox"]
         frac = (x1 - x0) * (y1 - y0) / canvas_area if canvas_area else 0.0
         if frac > 0.90:
             raise SystemExit(
-                f"REFUSED: 容器 {el['id']} 占画布 {frac:.0%}——这是把环境画进内容层。\n"
-                f"  环境（底色）只能走 spec.background 的 solid/gradient 槽位，不能做成 shapes 里的全页形状：\n"
-                f"  形状会占 z 序、被当成内容选中、换主题要逐个删。\n"
-                f'  改法：删掉这个容器，改用 {{"type":"solid","color":"#XXXXXX"}}。')
+                f"REFUSED: 容器 {el['id']} 占画布 {frac:.0%}——禁止把整页环境画进内容层。\n"
+                f"  本技能仅重建前景元素（背景留白供母版承接），全页形状会占 z 序、被当成内容选中、换主题要逐个删。\n"
+                f"  改法：删掉这个全页容器，或拆分为实际前景卡片/独立透明素材。")
 
-    # 环境（slide background）先落地，内容层序见下方 draw 排序；两件事分开写，别混成一句注释
-    bg = spec.get("background")
-    if bg:
-        # 环境栏允许的形态。判据是「可参数化描述」而不是面积：
-        #   纯色   = 3 个字节，逐像素可预测；
-        #   渐变   = 3~5 个参数，逐像素也可预测（2.22 起支持；以前写"渐变不占优"，
-        #            那条结论是在 gradient_angle 反号 bug 还在时测的，已作废）；
-        #   图片底 = N×M×3 字节像素，无参数 → 整页截图当底就是这条路径，**永久禁止**。
-        btype = str(bg.get("type", "solid")).lower()
-        if btype not in ("solid", "gradient"):
-            raise SystemExit(
-                f"REFUSED: background.type={btype!r} 不接受。环境栏只收 solid / gradient。\n"
-                f"  图片底 = 整页截图当底（要防的就是这个，永久禁止）；\n"
-                f'  gradient 写 {{"type":"gradient","gradient":["#EEF7FE","#D2E9FC","#F2FAFE"],'
-                f'"gradient_pos":[0,0.5,1],"gradient_angle":90}}。')
-        if btype == "gradient":
-            cols = [_hex6(c, "background.gradient") for c in (bg.get("gradient") or [])]
-            if len(cols) < 2:
-                raise SystemExit("REFUSED: background.gradient 至少要 2 档色")
-            sld_bg = slide.background
-            sld_bg.fill.gradient()
-            # sld_bg._element 是 p:cSld，真正的填充挂在 p:bg/p:bgPr 下
-            bg_el = sld_bg._element.find(qn("p:bg"))
-            bgPr = bg_el.find(qn("p:bgPr")) if bg_el is not None else None
-            gf = bgPr.find(qn("a:gradFill")) if bgPr is not None else None
-            if gf is None:
-                raise SystemExit("REFUSED: 背景渐变的 a:gradFill 没建出来（python-pptx 版本？）")
-            _write_gradfill(gf, cols, bg.get("gradient_pos"),
-                            float(bg.get("gradient_angle", 90)))
-        if btype == "solid":
-            # 背景色这条人话校验原有（2026-11-08 P2c 核实：它早就在，不动它）。
-            hexv = str(bg.get("color", "")).lstrip("#").upper()
-            if len(hexv) != 6 or any(c not in "0123456789ABCDEF" for c in hexv):
-                raise SystemExit(f"REFUSED: background.color={bg.get('color')!r} 不是 6 位十六进制")
-            slide.background.fill.solid()
-            slide.background.fill.fore_color.rgb = RGBColor.from_string(hexv)
+    # 仅重建前景元素：不铺画布背景（留白交由用户母版承接），即使旧 spec 残留 background 也忽略。
     # 层序：默认仍是「容器 100 → 图片 200 → 文字 300」，与历史产物逐字节一致；
     # 元素可显式给 z_index 覆盖所在层的默认值。原来写死"文字永远最后画"，
     # 于是"卡片压住文字""图片压住卡片"这类设计根本画不出来（2026-11-07 审计）。
     # 同值时按「层序 → 声明顺序」排序，不赌 sort 的稳定性。
-    LAYER_Z = {"containers": 100.0, "assets": 200.0, "elements": 300.0}
     draw = []
     for sec in ("containers", "assets", "elements"):
         for i, el in enumerate(spec.get(sec, [])):
@@ -729,8 +795,7 @@ def main() -> int:
             # 等于用文案决定行为——改一句话就静默丢元素，且没有任何账本。
             if sec == "elements" and el.get("skip") is True:
                 continue
-            z = el.get("z_index")
-            draw.append((LAYER_Z[sec] if z is None else float(z), LAYER_Z[sec], i, sec, el))
+            draw.append((*draw_order(sec, el), i, sec, el))
     draw.sort(key=lambda t: (t[0], t[1], t[2]))
     skipped = [el.get("id") for el in spec.get("elements", []) if el.get("skip") is True]
     for _z, _layer, _i, sec, el in draw:

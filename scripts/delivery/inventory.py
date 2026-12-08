@@ -59,6 +59,10 @@ def derive(el: dict, sec: str) -> dict:
                 "evidence": f"text(len={len(str(el.get('text','')))}) style={el.get('style')} "
                             f"size_pt={el.get('size_pt')} color={el.get('color')}"}
     if sec == "containers":
+        ct = str(el.get("type") or "")
+        if ct == "chart":
+            return {"reason": "native-simple",
+                    "evidence": f"chart kind={el.get('kind')} mode={el.get('render_mode', 'native')}"}
         sh = el.get("shape")
         if sh == "freeform":
             return {"reason": "native-freeform",
@@ -68,13 +72,12 @@ def derive(el: dict, sec: str) -> dict:
                 # 而且没有任何检查会发现三处不一致（spec / override / evidence）。
                 "evidence": f"shape={sh or 'rounded_rect'} fill={_hex(el)}"}
     if sec == "assets":
-        m = el.get("mask")
+        m = el.get("mask") or "cutout"
         if m == "circle" and el.get("circle"):
             return {"reason": "raster-circle",
                     "evidence": f"mask=circle r={el['circle'][2]} bbox={el['bbox'][2]-el['bbox'][0]}x{el['bbox'][3]-el['bbox'][1]}"}
-        # α 来自图像本身（模型或颜色/几何判据）的三种归到 raster-matte：
-        # cutout=matting、flat=去纯底、pictogram=蓝图元隔离。
-        if m in ("cutout", "flat", "pictogram", "chroma"):
+        # α 来自图像本身（模型或颜色/几何判据）的统一归到 raster-matte
+        if m in ("cutout", "flat", "pictogram", "chroma", "duotone"):
             return {"reason": "raster-matte", "evidence": f"mask={m} src={bool(el.get('src'))}"}
         # feather 是"整块留图 + 逐边羽化"，像素来源仍是原图 → 归 raster-crop
         # crop_note 由裁框与羽化参数直接推出来：这些数就是"为什么这么裁"的事实，
@@ -165,7 +168,6 @@ def plan_deps(spec_path: Path, inv: dict) -> dict:
     # 注意 expand=False：plan 依赖键要记的是**raw**（文件里真正写了什么），不是展开值。
     view = specmerge.load_merged(spec_path, quiet=True)
     production = {sec: view.get(sec) or [] for sec in specmerge.SECTIONS}
-    production["background"] = view.get("background") or {}
     production["canvas"] = view.get("canvas") or {}
     decisions = []
     for row in (inv.get("items") or []):
@@ -331,7 +333,7 @@ def main() -> int:
     a = ap.parse_args()
 
     page = Path(a.page).resolve()
-    spec_path = next((p for p in (page / "spec.json", page / "page" / "spec.json") if p.exists()), None)
+    spec_path = page / "spec.json" if (page / "spec.json").exists() else None
     if not spec_path:
         raise SystemExit(f"REFUSED: {page} 下没有 spec.json")
 

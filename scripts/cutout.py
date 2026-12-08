@@ -163,7 +163,10 @@ def _missing_model_message() -> str:
 def load_session(path: str):
     import onnxruntime as ort
     so = ort.SessionOptions()
-    so.intra_op_num_threads = 0
+    so.inter_op_num_threads = 1
+    so.intra_op_num_threads = min(4, os.cpu_count() or 2)
+    so.enable_cpu_mem_arena = False
+    so.enable_mem_pattern = False
     return ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
 
 
@@ -192,6 +195,30 @@ def predict(sess, rgb_u8: np.ndarray, size: int | None = None) -> np.ndarray:
     return np.clip(a, 0, 1)
 
 
+def clean_alpha_islands(alpha: np.ndarray) -> np.ndarray:
+    """剔除贴近裁框边缘的极小孤立碎块（< 0.5% 主体面积且 < 250px）与 1~4px 细直边线，防止邻居卡片边线或背景杂丝渗入。"""
+    mask = (alpha > 0.12).astype(np.uint8)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if num <= 2:
+        return alpha
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    max_area = int(areas.max()) if len(areas) else 0
+    if max_area < 200:
+        return alpha
+    h, w = alpha.shape
+    out = alpha.copy()
+    for lbl in range(1, num):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        x, y, bw, bh = [int(stats[lbl, k]) for k in (
+            cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT)]
+        near_edge = (x <= 8 or y <= 8 or x + bw >= w - 8 or y + bh >= h - 8)
+        is_thin_border = near_edge and ((bw <= 5 and bh >= 16) or (bh <= 5 and bw >= 16))
+        is_tiny_speck = near_edge and area < min(250, max(40, int(max_area * 0.005)))
+        if is_thin_border or is_tiny_speck:
+            out[labels == lbl] = 0.0
+    return out
+
+
 def decontaminate(rgb: np.ndarray, a: np.ndarray, bg: np.ndarray) -> np.ndarray:
     """C = a*F + (1-a)*B  ->  F = (C - (1-a)*B)/a，只在 0.05<a<0.95 用。"""
     out = rgb.astype(np.float32).copy()
@@ -202,33 +229,7 @@ def decontaminate(rgb: np.ndarray, a: np.ndarray, bg: np.ndarray) -> np.ndarray:
     return out.astype(np.uint8)
 
 
-def _write_src_to_override(spec: dict, spec_path: Path) -> None:
-    """只把 assets[*].src 写进 override.json，spec.json 保持只读。
 
-    为什么必须改：spec 的唯一写者是 extract.py。这两个工具原来整份回写 spec，
-    等于给 spec 加了第二、第三个写者——extract 一重跑就把 src 冲掉（2.4.5 事故的结构成因）。
-    只写 src，且只写相对 spec 的路径，换机器也能用。
-    """
-    import specmerge
-    ov_path = spec_path.parent / "override.json"
-    ov = specmerge.load(ov_path)
-    patch = {}
-    for el in spec.get("assets", []):
-        src = el.get("src")
-        if not src:
-            continue
-        p = Path(src)
-        try:
-            rel = p.resolve().relative_to(spec_path.parent.resolve())
-            src = str(rel).replace("\\", "/")
-        except ValueError:
-            src = str(p)
-        patch.setdefault("assets", {}).setdefault(el["id"], {})["src"] = src
-    if patch:
-        for k, v in patch["assets"].items():
-            ov.setdefault("assets", {}).setdefault(k, {}).update(v)
-        ov_path.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
-        print(f"  src → {ov_path.name}（{len(patch['assets'])} 项；spec.json 未动）")
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -276,27 +277,31 @@ def main() -> int:
     for el in todo:
         t0 = time.time()
         x0, y0, x1, y1 = [int(round(v)) for v in el["bbox"]]
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(W, x1), min(H, y1)
+        if x1 <= x0 or y1 <= y0:
+            print(f"  FAIL {el['id']} 非法或越界 bbox={el['bbox']}（图尺寸 {W}x{H}）")
+            continue
         px0, py0 = max(0, x0 - a.pad), max(0, y0 - a.pad)
         px1, py1 = min(W, x1 + a.pad), min(H, y1 + a.pad)
         crop = img[py0:py1, px0:px1]
         alpha_full = predict(sess, crop)
-        # pad 内的外扩部分按比例裁回
-        sx, sy = alpha_full.shape[1] / (px1 - px0), alpha_full.shape[0] / (py1 - py0)
-        alpha = alpha_full[int((y0 - py0) * sy):int((y1 - py0) * sy),
-                           int((x0 - px0) * sx):int((x1 - px0) * sx)]
+        alpha = alpha_full[y0 - py0:y1 - py0, x0 - px0:x1 - px0]
         sub = img[y0:y1, x0:x1]
-        alpha = alpha[:sub.shape[0], :sub.shape[1]]
+        if alpha.shape[:2] != sub.shape[:2]:
+            alpha = np.array(Image.fromarray((alpha * 255).astype(np.uint8)).resize((sub.shape[1], sub.shape[0]), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+        alpha = clean_alpha_islands(alpha)
         bg = np.median(sub[alpha < 0.05].reshape(-1, 3), axis=0) if (alpha < 0.05).any() else np.array([255, 255, 255])
         clean = decontaminate(sub, alpha, bg)
         rgba = np.dstack([clean, (alpha * 255).astype(np.uint8)])
         p = outdir / f"{el['id']}.png"
         Image.fromarray(rgba).save(p)
         el["src"] = str(p)
-        # 深底预览：alpha 一致性一眼可判
-        dark = np.zeros_like(sub); dark[:] = (18, 22, 30)
-        for c in range(3):
-            dark[:, :, c] = (clean[:, :, c] * alpha + dark[:, :, c] * (1 - alpha)).astype(np.uint8)
-        Image.fromarray(dark).save(outdir / f"{el['id']}-dark.png")
+        if os.environ.get("PPT_DEBUG_DARK") == "1":
+            dark = np.zeros_like(sub); dark[:] = (18, 22, 30)
+            for c in range(3):
+                dark[:, :, c] = (clean[:, :, c] * alpha + dark[:, :, c] * (1 - alpha)).astype(np.uint8)
+            Image.fromarray(dark).save(outdir / f"{el['id']}-dark.png")
         # α≈1 = 什么都没去掉 = 这块根本不该走 matting（圆盘/图标/色块该走 circle/chroma）。
         # 本机实测：右侧三个图标的 cutout α 均值 0.99~1.00，成品保留整块方形底，
         # 在卡片上露出一圈方边；后续只能靠四角硬边判据才发现（本文件 §四角检测）。
@@ -316,7 +321,7 @@ def main() -> int:
             warn = f"  WARN 四角α={ea:.2f}，整块没抠开（图标/圆盘请改用 mask=circle 或 chroma）"
         print(f"  {el['id']} {sub.shape[1]}x{sub.shape[0]}  alpha均值={am:.2f}  {time.time()-t0:.1f}s{warn}")
 
-    _write_src_to_override(spec, Path(a.spec))
+    specmerge.write_src_to_override(spec, Path(a.spec))
     return 0
 
 

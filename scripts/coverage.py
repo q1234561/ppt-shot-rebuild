@@ -4,7 +4,7 @@
 用 OCR 当基准等于用"看漏的东西"去查"看漏的东西"。
 
 做法（三步，顺序不能反）：
-1. **估背景**：大核中值滤波。细笔画的文字/线条在中值核里被吃掉，剩下的就是底色（渐变页也成立）。
+1. **估背景**：从左右页边探测底色，已重建的对象不参与采样。边距无可用样本时用中值滤波兜底。
 2. **墨迹掩码** = 与背景的通道差 > 阈值。抗锯齿边缘会带一点差，靠阈值和 3px 膨胀吸收。
 3. **残差** = 墨迹 −（∪所有 spec bbox 膨胀 3px）− 背景白名单；连通域 ≥ `min_frac × W × H` 才报。
 
@@ -36,8 +36,8 @@ DILATE = 3          # spec bbox 外扩（px）：bbox 通常贴着墨迹，不�
 EDGE = 14           # 画布四边忽略带（px）：页边阴影/圆角抗锯齿是渲染痕迹，不是内容
 
 
-def estimate_bg(rgb: np.ndarray) -> tuple[np.ndarray, dict]:
-    """估背景：两侧页边距的逐行中位数；边距不干净的行退回中值滤波。
+def estimate_bg(rgb: np.ndarray, covered: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+    """估背景：两侧页边距的逐行中位数；只用未被已重建对象占用的像素。
 
     **左右分开判**：第一版把两侧 40 列混在一起算 std，只要一侧干净就被判成"干净"，
     另一侧压着内容也发现不了（实测 46 页右页边压着紫蓝横带，左页边是干净渐变，混算 std=12.5 → 误判干净）。
@@ -49,18 +49,31 @@ def estimate_bg(rgb: np.ndarray) -> tuple[np.ndarray, dict]:
     h, w = rgb.shape[:2]
     med = cv2.medianBlur(rgb, 9)
     band, probe = EDGE, 20
-    lcols = list(range(band, min(band + probe, w)))
-    rcols = list(range(max(band, w - band - probe), w - band))
     out = med.astype(np.int16).copy()
     ok_rows = np.zeros(h, bool)
-    if lcols and rcols:
-        lmed = np.median(rgb[:, lcols, :].astype(np.int16), axis=1)
-        rmed = np.median(rgb[:, rcols, :].astype(np.int16), axis=1)
-        lstd = rgb[:, lcols, :].astype(np.int16).reshape(h, -1).std(axis=1)
-        rstd = rgb[:, rcols, :].astype(np.int16).reshape(h, -1).std(axis=1)
-        ok_rows = (lstd < 25) & (rstd < 25)
-        row_med = (lmed + rmed) / 2.0
-        out[ok_rows] = row_med[ok_rows][:, None, :]
+    if w >= 2 * (band + probe):
+        def sample(lo, hi):
+            values = rgb[:, lo:hi, :]
+            if covered is None:
+                excluded = np.zeros(values.shape[:2], bool)
+            else:
+                excluded = covered[:, lo:hi]
+            available = np.count_nonzero(~excluded, axis=1) >= probe // 2
+            samples = np.ma.array(values, mask=np.broadcast_to(excluded[..., None], values.shape))
+            stable = samples.reshape(h, -1).std(axis=1).filled(np.inf) < 25
+            return np.ma.median(samples, axis=1).filled(0), available, stable
+
+        lmed, left, lgood = sample(band, band + probe)
+        rmed, right, rgood = sample(w - band - probe, w - band)
+        # A known foreground on one side can make that probe unusable.
+        # Trust the opposite stable probe in that case. Unknown textured
+        # samples still trigger the fallback, as they could be an omission.
+        use_left = left & lgood & (~right | rgood)
+        use_right = right & rgood & (~left | lgood)
+        ok_rows = use_left | use_right
+        numerator = lmed * use_left[:, None] + rmed * use_right[:, None]
+        denominator = use_left.astype(int) + use_right.astype(int)
+        out[ok_rows] = (numerator[ok_rows] / denominator[ok_rows, None])[:, None, :]
 
     # 连续退化段：报告要能说"哪几行不可信"，不是一个数字
     ranges, start = [], None
@@ -100,7 +113,14 @@ def product_ids(page: Path, out_name: str = "out.pptx", pptx_path: Path | None =
         prs = Presentation(str(p))
         if not prs.slides:
             return None, "成品没有任何幻灯片"
-        return {shape_id(sh) for sh in prs.slides[0].shapes}, "pptx"
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+        def _walk(shapes):
+            for sh in shapes:
+                if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+                    yield from _walk(sh.shapes)
+                else:
+                    yield shape_id(sh)
+        return set(_walk(prs.slides[0].shapes)), "pptx"
     except Exception as exc:                     # noqa: BLE001
         return None, f"成品读不出来：{exc}"
 
@@ -136,20 +156,25 @@ def spec_boxes(spec: dict, keep: set[str] | None = None) -> list[list[float]]:
 
 
 def skipped_boxes(spec: dict, keep: set[str] | None) -> list[dict]:
-    """声明了但没算进覆盖的框 —— 报告里要点名，否则人看不出"为什么这块没被盖"。"""
-    used = spec_boxes(spec, keep)
+    """声明了但没算进覆盖的框 —— 按 (section, id) 判定而非按 bbox 值去重。"""
     out = []
     for seg in ("containers", "elements", "assets"):
         for it in spec.get(seg) or []:
-            if not isinstance(it, dict) or not it.get("bbox"):
+            if not isinstance(it, dict) or not it.get("bbox") or it.get("skip") is True:
                 continue
             bb = [float(v) for v in it["bbox"]]
             if len(bb) != 4 or bb[2] <= bb[0] or bb[3] <= bb[1]:
                 continue
-            if bb in used:
-                continue
-            out.append({"id": str(it.get("id") or ""), "section": seg,
-                        "why": ("不在成品里" if keep is not None else "未产出（候选/无 src）")})
+            eid = str(it.get("id") or "")
+            if keep is not None:
+                if eid in keep:
+                    continue
+                why = "不在成品里"
+            else:
+                if seg != "assets" or it.get("src"):
+                    continue
+                why = "未产出（候选/无 src）"
+            out.append({"id": eid, "section": seg, "why": why})
     return out
 
 
@@ -179,10 +204,6 @@ def run(page: Path, whitelist_path: Path | None, min_frac: float, ink_diff: int,
         raise SystemExit(f"读不到参考图：{ref_p}")
     H, W = img.shape[:2]
 
-    bg, bg_info = estimate_bg(img)
-    diff = np.abs(img.astype(np.int16) - bg.astype(np.int16)).max(axis=2)
-    ink = diff > ink_diff
-
     # 只有**成品里实际存在**的对象才算已覆盖（2026-11-10，见 product_ids 的注释）
     keep, basis = product_ids(page, pptx_path=pptx_path)
     if pptx_path is not None and keep is None:
@@ -195,6 +216,9 @@ def run(page: Path, whitelist_path: Path | None, min_frac: float, ink_diff: int,
         cv2.rectangle(covered, (int(x0) - DILATE, int(y0) - DILATE),
                       (int(x1) + DILATE, int(y1) + DILATE), 1, -1)
     covered = covered.astype(bool)
+    bg, bg_info = estimate_bg(img, covered)
+    diff = np.abs(img.astype(np.int16) - bg.astype(np.int16)).max(axis=2)
+    ink = diff > ink_diff
 
     white = whitelist_mask((json.loads(whitelist_path.read_text(encoding="utf-8")).get("rects")
                             if whitelist_path else []), img.shape)
@@ -218,15 +242,33 @@ def run(page: Path, whitelist_path: Path | None, min_frac: float, ink_diff: int,
         residual[:EDGE, :] = residual[-EDGE:, :] = False
         residual[:, :EDGE] = residual[:, -EDGE:] = False
 
+    cutout_halo = np.zeros((H, W), bool)
+    for it in spec.get("assets") or []:
+        if (it.get("mask") or "cutout") == "cutout" and isinstance(it.get("bbox"), list) and len(it["bbox"]) == 4:
+            if keep is not None and it.get("id") not in keep:
+                continue
+            cx0, cy0, cx1, cy1 = [int(round(v)) for v in it["bbox"]]
+            cv2.rectangle(cutout_halo.view(np.uint8), (max(0, cx0 - 40), max(0, cy0 - 40)),
+                          (min(W, cx1 + 40), min(H, cy1 + 40)), 1, -1)
+
     n, lab, stats, cent = cv2.connectedComponentsWithStats(residual.astype(np.uint8), connectivity=8)
     thr_area = min_frac * W * H
     blocks = []
     for i in range(1, n):
         x, y, w, h, area = stats[i]
-        if area >= thr_area:
-            blocks.append({"bbox": [int(x), int(y), int(x + w), int(y + h)],
-                           "area": int(area), "area_frac": round(float(area) / (W * H), 5),
-                           "cx": round(float(cent[i][0]), 1), "cy": round(float(cent[i][1]), 1)})
+        if area < thr_area:
+            continue
+        # 过滤 1~5px 细长分割线/投影残带（非漏做前景块）
+        if min(w, h) <= 5 and max(w, h) / max(1, min(w, h)) >= 20:
+            continue
+        # 过滤紧邻 cutout 人物/照片边缘的柔边背景渐变带
+        comp_mask = (lab == i)
+        halo_overlap = float((cutout_halo & comp_mask).sum()) / max(1, int(area))
+        if halo_overlap >= 0.70 and min(w, h) <= 45:
+            continue
+        blocks.append({"bbox": [int(x), int(y), int(x + w), int(y + h)],
+                       "area": int(area), "area_frac": round(float(area) / (W * H), 5),
+                       "cx": round(float(cent[i][0]), 1), "cy": round(float(cent[i][1]), 1)})
     blocks.sort(key=lambda b: -b["area"])
 
     # 三态，和 assetcheck 的 unproven 同一套逻辑：
@@ -246,7 +288,7 @@ def run(page: Path, whitelist_path: Path | None, min_frac: float, ink_diff: int,
         "stage": "coverage", "kind": "coverage",
         "status": status,
         "page": page.name, "canvas": [W, H],
-        "method": "ink mask (median-blur bg) − dilated spec bboxes − whitelist",
+        "method": "ink mask (uncovered edge samples or median-blur background) − dilated spec bboxes − whitelist",
         "params": {"ink_diff": ink_diff, "min_frac": min_frac, "dilate_px": DILATE, "edge_ignore_px": EDGE,
                    "bg_fallback_rows": bg_info["bg_fallback_rows"],
                    "min_area_px": round(thr_area, 1)},

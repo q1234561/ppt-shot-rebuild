@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -32,16 +31,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))            # scripts/
 sys.path.insert(0, str(Path(__file__).resolve().parent))                   # delivery/
 import specmerge
+import python_child
 import inventory as inv_mod
 import report_state as rs
-from consts import shape_id    # 「这形状是谁」的唯一取值处（name 可以是人写的别名）
-# 素材质量判据（C5）的实现留在 gate_v2 里，这里只接线——两条检查共用一份代码，
-# 免得同一判据在库里长出两份（本库历史上为此吃过多次"两份实现算出两个结论"的亏）。
-from gate_v2 import c5_assets
+from consts import canvas_bleed_sides, shape_id
+# c5_assets 延迟导入（避免每次 gates 启动都拉起 numpy/PIL）
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent.parent
-PY = sys.executable
 
 
 def _md5(p: Path) -> str:
@@ -49,15 +46,24 @@ def _md5(p: Path) -> str:
 
 
 def _find_spec(page: Path) -> Path:
-    for c in (page / "spec.json", page / "page" / "spec.json"):
-        if c.exists():
-            return c
+    c = page / "spec.json"
+    if c.exists():
+        return c
     raise SystemExit(f"REFUSED: {page} 下没有 spec.json")
 
 
 def _run(cmd: list) -> tuple[int, str]:
-    r = subprocess.run([PY] + [str(c) for c in cmd], capture_output=True, text=True)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    r = python_child.run(cmd)
+    return r.returncode, r.stdout + r.stderr
+
+
+def _child_errors(tool: str, code: int, out: str) -> list[str]:
+    lines = out.strip().splitlines()
+    failures = [line.strip() for line in lines if line.lstrip().startswith("FAIL")]
+    detail = failures[:15] or [lines[-1] if lines else f"退出码 {code}，无诊断输出"]
+    if len(failures) > 15:
+        detail.append(f"... 共 {len(failures)} 条 FAIL（已截断，完整清单见对应检查报告）")
+    return [f"{tool}: {line}" for line in detail]
 
 
 def _read_json(path: Path) -> tuple[dict | None, str]:
@@ -86,7 +92,7 @@ def check_plan(page: Path, spec_path: Path) -> tuple[list[str], list[str]]:
 
     rc, out = _run([SKILL / "scripts/delivery/spec_lint.py", "--spec", spec_path])
     if rc != 0:
-        errs += [f"spec_lint: {ln.strip()}" for ln in out.splitlines() if ln.strip().startswith("FAIL")]
+        errs += _child_errors("spec_lint", rc, out)
 
     notes.append("composite_panels: 未实现（缺 group_id 字段），本阶段不检查")
     notes.append("plan 不读取 quality/verify 的结论：那两份是诊断，且可能来自上一版输入")
@@ -100,14 +106,11 @@ def _assetcheck_key(spec_path: Path) -> str:
 
 def check_assets(page: Path, spec_path: Path, produce: bool = False) -> tuple[list[str], list[str]]:
     errs, notes = [], []
-    # 0) 素材裁框的两条硬不变量（压字 / 空产物）。以前这套逻辑散在 inventory.check 里，
-    #    只管"文字中心点是否落在裁片内"，小图标压住半个字会漏；统一交给 asset_guard。
-    rc, out = _run_tool("asset_guard.py", ["--page", str(page)])
+    # 压字由 plan 检查。这里检查 PNG 是否有有效主体，以及内侧裁框是否切过主体。
+    rc, out = _run_tool("asset_guard.py", ["--page", str(page), "--spec", str(spec_path)])
     if rc != 0:
-        tail = [ln for ln in out.strip().splitlines() if ln.startswith("FAIL")][:6]
-        errs += ["asset_guard: " + t.replace("FAIL ", "") for t in tail] or ["asset_guard 未过"]
-    base = json.loads(spec_path.read_text(encoding="utf-8"))
-    view, _ = specmerge.apply(base, specmerge.load(spec_path.parent / "override.json"))
+        errs += _child_errors("asset_guard", rc, out)
+    view = specmerge.load_merged(spec_path, quiet=True)
     inv, _ = _read_json(spec_path.parent / "inventory.json")
     raster = {i["id"]: i for i in (inv or {}).get("items", []) if str(i.get("kind")) == "raster"}
 
@@ -118,13 +121,11 @@ def check_assets(page: Path, spec_path: Path, produce: bool = False) -> tuple[li
         if not src:
             errs.append(f"{el.get('id')}: raster 没有 src")
             continue
-        p = Path(src)
-        cand = [p] if p.is_absolute() else [spec_path.parent / p, spec_path.parent.parent / p]
-        f = next((c for c in cand if c.exists()), None)
+        f = rs._resolve_src(spec_path.parent, src)
         if not f:
             errs.append(f"{el.get('id')}: src 文件不存在 {src}")
             continue
-        # 2) 四角 alpha=0（方片底会露直角）；羽化裁片（raster-crop）不查——它的四角本来就该是半透明渐变
+        # 裁片与画布边界相接时，画布外一侧允许出血。其余角落仍须透明。
         reason = (raster.get(el.get("id")) or {}).get("reason")
         try:
             with Image.open(f) as im:
@@ -135,7 +136,10 @@ def check_assets(page: Path, spec_path: Path, produce: bool = False) -> tuple[li
                     continue
                 corners = [a.getpixel((0, 0)), a.getpixel((im.width - 1, 0)),
                            a.getpixel((0, im.height - 1)), a.getpixel((im.width - 1, im.height - 1))]
-                if reason in ("raster-circle", "raster-matte") and max(corners) > 8:
+                bleed = canvas_bleed_sides(el.get("bbox"), view.get("canvas") or {})
+                edges = ({"left", "top"}, {"right", "top"}, {"left", "bottom"}, {"right", "bottom"})
+                if reason in ("raster-circle", "raster-matte") and any(
+                        value > 8 and not (bleed & sides) for value, sides in zip(corners, edges)):
                     errs.append(f"{el.get('id')}: 四角 alpha={corners}（应≈0）——方片底会露直角")
         except Exception as exc:
             errs.append(f"{el.get('id')}: 读素材失败 {exc}")
@@ -146,10 +150,11 @@ def check_assets(page: Path, spec_path: Path, produce: bool = False) -> tuple[li
     rd = rs.read_report(ac, key)
     if produce and not rd["passed"]:
         rc, out = _run([SKILL / "scripts/assetcheck.py", "--spec", spec_path,
-                        "--reference", spec_path.parent / "reference.png",
                         "--out", ac])
         rd = rs.read_report(ac, _assetcheck_key(spec_path))
         notes.append(f"assetcheck 已重跑（exit={rc}）")
+        if rc != 0 and (rc != 1 or rd["validity"] != "current" or rd["passed"]):
+            errs += _child_errors("assetcheck", rc, out)
     if not rd["passed"]:
         if rd["validity"] in ("missing", "stale", "invalid"):
             errs.append(f"assetcheck 不可用：{rs.describe(rd)}")
@@ -166,7 +171,7 @@ def check_assets(page: Path, spec_path: Path, produce: bool = False) -> tuple[li
             # 但它**永不阻塞**——阻塞会逼人去开 locked 旁路，那就重建了 cover 时代的老路。
             st = str(i.get("status") or "pass")
             if st != "pass":
-                notes.append(f"{i.get('id')}: 未证明（{st}）——不阻塞，交付说明需点名")
+                notes.append(f"{i.get('id')}: 未证明（{st}）——不阻塞，需人目检")
             elif i.get("warn") and i.get("id") in raster:
                 notes.append(f"{i['id']}: assetcheck 有 WARN（{i['warn']}）——需换底色目检")
     return errs, notes
@@ -174,8 +179,7 @@ def check_assets(page: Path, spec_path: Path, produce: bool = False) -> tuple[li
 
 # ---------------------------------------------------------------- presence
 def _run_tool(name: str, args: list[str]) -> tuple[int, str]:
-    r = subprocess.run([PY, str(HERE / name)] + [str(a) for a in args], capture_output=True, text=True)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    return _run([HERE / name, *args])
 
 
 def check_presence(page: Path, spec_path: Path, out_path: Path) -> tuple[list[str], list[str]]:
@@ -193,24 +197,42 @@ def check_presence(page: Path, spec_path: Path, out_path: Path) -> tuple[list[st
     errs: list[str] = []
     if not out_path.exists():
         return [f"presence 无法执行：缺成品 {out_path.name}"], []
+    def _iter_tracked_shapes(shapes, want_set):
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
+        for sh in shapes:
+            if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+                if shape_id(sh) in want_set:
+                    yield sh  # 复合图示/矢量图表以 GroupShape 整体作为声明对象
+                else:
+                    yield from _iter_tracked_shapes(sh.shapes, want_set)
+            else:
+                yield sh
+
     try:
         from pptx import Presentation
         spec = rs.merged_view(spec_path)
-        want = [e["id"] for sec in ("containers", "assets", "elements") for e in spec.get(sec, [])]
+        want = [
+            e["id"]
+            for sec in ("containers", "assets", "elements")
+            for e in spec.get(sec, [])
+            if not e.get("skip") and not e.get("_symbol")
+        ]
         prs = Presentation(str(out_path))
-        got = [shape_id(sh) for sh in prs.slides[0].shapes]
+        got = [shape_id(sh) for sh in _iter_tracked_shapes(prs.slides[0].shapes, set(want))]
     except Exception as exc:
         return [f"presence 无法执行：在场检查读不出来：{exc}"], []
+    want_set = set(want)
     missing = [i for i in want if i not in got]
-    extra = sorted({i for i in got if i not in set(want)})
+    extra = sorted({i for i in got if i not in want_set})
     dup = sorted({i for i in got if got.count(i) > 1})
     if missing:
-        errs.append(f"spec 声明了但 pptx 里没有（{len(missing)} 个）：{', '.join(missing[:8])}"
-                    f"—— 素材缺 src / mask 没人产图 / 文字被 skip 都会这样")
+        errs.append(f"spec 声明了但 pptx 里没有（{len(missing)} 个）：{', '.join(missing[:12])}"
+                    f"—— 素材缺 src / mask 没人产图会这样")
     if dup:
-        errs.append(f"pptx 里重复的 shape 名：{', '.join(dup[:8])}")
-    if extra and len(extra) <= 5:
-        errs.append(f"pptx 里有 spec 没声明的 shape：{', '.join(extra)}")
+        errs.append(f"pptx 里重复的 shape 名：{', '.join(dup[:12])}")
+    if extra:
+        tail = f" 等共 {len(extra)} 个" if len(extra) > 8 else ""
+        errs.append(f"pptx 里有 spec 没声明的 shape：{', '.join(extra[:8])}{tail}")
     return errs, []
 
 
@@ -252,14 +274,18 @@ def check_delivery(page: Path, spec_path: Path, out_path: Path, rendered: Path,
     if not build_rd["passed"]:
         errs.append(f"build/render 不可用：{rs.describe(build_rd)}")
 
-    # 元素在场：读 pptx 很便宜，且它抓的是"整块缺失"，每次成品变了都重算
+    # 元素在场：优先复用 current 的 presence.json，无效或缺失时重算
     if out_path.exists():
-        e_pres, _ = check_presence(page, spec_path, out_path)
         pkey = rs.key_presence(spec_path, out_path)
-        rs.write_report(d / "_check" / "presence.json",
-                        {"stage": "presence", "kind": "presence",
-                         "outcome": "pass" if not e_pres else "fail", "errors": e_pres},
-                        pkey)
+        pres_rd = rs.read_report(d / "_check" / "presence.json", pkey)
+        if pres_rd["validity"] == "current":
+            e_pres = list((pres_rd.get("report") or {}).get("errors") or [])
+        else:
+            e_pres, _ = check_presence(page, spec_path, out_path)
+            rs.write_report(d / "_check" / "presence.json",
+                            {"stage": "presence", "kind": "presence",
+                             "outcome": "pass" if not e_pres else "fail", "errors": e_pres},
+                            pkey)
         errs += e_pres
 
     # 可编辑：有有效报告就复用，不重复渲染
@@ -275,6 +301,8 @@ def check_delivery(page: Path, spec_path: Path, out_path: Path, rendered: Path,
             notes.append(f"editability 已重跑（exit={rc}）")
             edit_rd = rs.read_report(d / "_check" / "editability.json",
                                      rs.key_editability(spec_path, out_path, width, height))
+            if rc != 0 and (rc != 1 or edit_rd["validity"] != "current" or edit_rd["passed"]):
+                errs += _child_errors("editability", rc, out)
 
     if not edit_rd["passed"]:
         errs.append(f"可编辑检查不可用：{rs.describe(edit_rd)}")
@@ -292,28 +320,69 @@ def check_delivery(page: Path, spec_path: Path, out_path: Path, rendered: Path,
     # 真正缺的不是签字，是**可见性**：cycle 只读 errors、把 notes 丢掉，WARN 从来没出现在终端。
     # 所以这里只往 notes 里塞（带「素材：」前缀，cycle 会把它印成"记录 N 项（不阻塞交付）"）。
     try:
-        c5 = c5_assets(page)
+        c5 = _c5_assets(page)
         notes += [f"素材：{n}" for n in c5["notes"]]
         notes += [f"素材：{f}" for f in c5["fails"]]
     except Exception as exc:                       # noqa: BLE001
         notes.append(f"素材：质量检查跑不起来（只记录）：{exc}")
 
-    # OOXML：每个文字 run 必须有东亚字体
+    # OOXML：每个非空文字 run 必须有东亚字体 <a:ea typeface="...">
     if out_path.exists():
         try:
+            import xml.etree.ElementTree as ET
+            A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
             with zipfile.ZipFile(out_path) as z:
                 names = [n for n in z.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")]
                 miss_ea = 0
                 runs = 0
                 for n in names:
-                    xml = z.read(n).decode("utf-8")
-                    runs += xml.count("<a:rPr")
-                    miss_ea += max(0, xml.count("<a:rPr") - xml.count("<a:ea "))
+                    root = ET.fromstring(z.read(n))
+                    for r in root.iter(f"{A_NS}r"):
+                        t = r.find(f"{A_NS}t")
+                        if t is None or not (t.text or "").strip():
+                            continue
+                        runs += 1
+                        rpr = r.find(f"{A_NS}rPr")
+                        ea = rpr.find(f"{A_NS}ea") if rpr is not None else None
+                        if ea is None or not (ea.attrib.get("typeface") or "").strip():
+                            miss_ea += 1
                 if runs and miss_ea:
                     errs.append(f"{miss_ea}/{runs} 个文字 run 缺 <a:ea typeface>（中文会回退宋体）")
         except Exception as exc:
             errs.append(f"读 pptx 失败：{exc}")
     return errs, notes
+
+
+def _c5_assets(page: Path) -> dict:
+    """汇总素材提示和换底色目检记录。未签字的提示供复核，不影响退出码。"""
+    fails, notes = [], []
+    a, _ = _read_json(page / "_check" / "assets.json")
+    if not a:
+        return {"fails": ["没有素材检查报告：按不通过处理"], "notes": notes}
+    inv, _ = _read_json(page / "inventory.json")
+    inv = inv or {"items": []}
+    items = {i.get("id"): i for i in inv.get("items", [])}
+    warns, unsigned = [], []
+    for n in (a.get("notes") or []):
+        s = str(n)
+        if not ("WARN" in s or "需人目检" in s):
+            continue
+        eid = s.split(":")[0].strip()
+        if not eid or eid.startswith("assetcheck"):
+            continue
+        warns.append(eid)
+        it = items.get(eid) or {}
+        if not it.get("reviewed_on_bg"):
+            unsigned.append(eid)
+    notes.append(f"WARN {len(warns)} 条 / 已签 {len(warns)-len(unsigned)} 条 / 未签 {len(unsigned)} 条"
+                 f"（outcome={a.get('outcome')}）")
+    if unsigned:
+        fails.append(f"{len(unsigned)} 条 WARN 没人签：{', '.join(sorted(set(unsigned)))}"
+                     f"——仅记录，不拦交付；要留痕就在该 id 的 inventory 行写 reviewed_on_bg{{at,by,verdict}}")
+    if not (a.get("passed") if a.get("passed") is not None
+            else str(a.get("outcome") or "").lower() == "pass"):
+        fails.append("assetcheck 有 FAIL 项")
+    return {"fails": fails, "notes": notes, "warns": warns, "unsigned": unsigned}
 
 
 def delivery_deps(spec_path: Path, out_path: Path, rendered: Path, d: Path,

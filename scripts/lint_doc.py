@@ -37,7 +37,6 @@ from __future__ import annotations
 import argparse
 import ast
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -46,6 +45,7 @@ sys.path.insert(0, str(HERE))
 
 import build as B          # noqa: E402  SHAPES 是唯一真值
 import fastcut as F        # noqa: E402  MASK_KINDS 是唯一真值
+import python_child        # noqa: E402
 
 # 枚举式措辞：一旦出现，说明又在用"举例"代替"判据"
 BANNED_PHRASES = ["只有三件事", "文字、卡片、图片"]
@@ -155,13 +155,20 @@ def main() -> int:
             rp = HERE.parent / rel_md
         if rp.exists():
             text += "\n" + rp.read_text(encoding="utf-8")
+    # 同步检查根目录配套文档的脚本引用与 CLI 参数（仅在检查默认 SKILL.md 时启用）
+    if doc.resolve() == (HERE.parent / "SKILL.md").resolve():
+        for extra_name in ("README.md", "00-先读我-安装与自检.md", "验收口径速查.md"):
+            ep = HERE.parent / extra_name
+            if ep.exists():
+                text += "\n" + ep.read_text(encoding="utf-8")
     fails, lines = [], []
 
-    # L1 / L2
+    # L1 / L2（fastcut 的 8 种 mask + cutout 神经网络抠图）
+    valid_masks = set(F.MASK_KINDS) | {"cutout"}
     used_masks = set(re.findall(r'mask"?\s*:\s*"([a-z_]+)"', text))
-    unknown = sorted(used_masks - set(F.MASK_KINDS))
+    unknown = sorted(used_masks - valid_masks)
     if unknown:
-        fails.append(f"L1 文档写了代码没有的 mask：{unknown}（代码只有 {list(F.MASK_KINDS)}）")
+        fails.append(f"L1 文档写了代码没有的 mask：{unknown}（代码只有 {sorted(valid_masks)}）")
     missing = [k for k in F.MASK_KINDS if not words_in(text, k)]
     if missing:
         fails.append(f"L2 代码有但文档没写：{missing}（能力没进文档 = 下次必然用错）")
@@ -201,7 +208,7 @@ def main() -> int:
     lines.append(f"  L7 废口径 {len(retired)} 处")
 
     # L8 文档提到的 CLI 参数必须真实存在。
-    declared = set()
+    declared = {"--help"}
     for py in sorted(list(HERE.glob("*.py")) + list(HERE.glob("delivery/*.py"))):
         declared |= _flags(py)
     doc_args = set(re.findall(r"(?<![\w-])(--[a-z][a-z0-9-]*)", text))
@@ -214,8 +221,7 @@ def main() -> int:
     for rel, need in ENTRY_CONTRACT.items():
         py = HERE.parent / rel
         try:
-            r = subprocess.run([sys.executable, str(py), "--help"],
-                               capture_output=True, text=True, timeout=60)
+            r = python_child.run([py, "--help"], timeout=60)
             out = (r.stdout or "") + (r.stderr or "")
         except Exception as exc:
             fails.append(f"L9 {rel} 无法执行 --help：{exc}")
@@ -228,7 +234,7 @@ def main() -> int:
     # L10 命令行里的脚本-参数必须匹配到那个脚本
     wrong = []
     for block in _code_blocks(text):
-        for m in re.finditer(r"(?:\$(?:S|D)|\$skillRoot/scripts(?:/delivery)?)/([a-z0-9_]+\.py)([^\n]*)", block):
+        for m in re.finditer(r"(?:\$(?:S|D)|(?:\$skillRoot|\$SKILL_ROOT|\"\$SKILL_ROOT\")/scripts(?:/delivery)?)/([a-z0-9_]+\.py)([^\n]*)", block):
             name, tail = m.group(1), m.group(2)
             py = HERE / name if (HERE / name).exists() else HERE / "delivery" / name
             if not py.exists():

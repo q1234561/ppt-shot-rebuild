@@ -1,264 +1,174 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""renderd.py — 常驻渲染服务（COM 只 Attach 一次，本地 TCP）。
-
-为什么要有它：look.py 每次调用都要新起解释器 + Dispatch PowerPoint，
-实测 12s（冷）/23s（热），而真正的 Slide.Export 只要 0.09~0.22s。
-Attach 占了 95% 的时间——瓶颈不在渲染，在附加。
-
-协议（一行一条，制表符分隔）：
-  ping                                  -> OK <secs>
-  render   <pptx> <png> <w> <h>         -> OK <secs> <png_md5_12>
-  renderall<pptx> <outdir> <w> <h>      -> OK <secs> <n>       （多页 deck 一次导出）
-  quit                                  -> BYE
-
-红线（都是踩过的坑）：
-  * Export 的路径必须反斜杠，正斜杠会报「无法将 ^0 保存到 ^1」
-  * 渲染前复制成唯一文件名：缓存键是路径，Open 同路径会把内存里的旧实例交回来
-  * PowerPoint 是单例 STA：弹模态会永久阻塞 → 每条请求 15s 超时后 taskkill + 重新 Dispatch
-"""
+"""在单独的 Python 进程中导出幻灯片 PNG（优先 Windows PowerPoint COM，无 COM 时自动回落 LibreOffice + pdftoppm）。"""
 from __future__ import annotations
 
+import argparse
 import hashlib
-import os
 import shutil
-import socket
-import socketserver
 import subprocess
 import sys
 import tempfile
-import threading
 import time
+from pathlib import Path
 
-import win32com.client as win32
-
-HOST, PORT = "127.0.0.1", 8731
-TIMEOUT = 15.0
-LOCK = threading.Lock()
-_serial = 0
-_app = None
+try:
+    import win32com.client as win32
+except ImportError:
+    win32 = None
 
 
 def dispatch():
-    """拿到 PowerPoint 实例；失败就杀进程重试一次。
+    if win32 is None:
+        raise RuntimeError("渲染需要 Windows 桌面 PowerPoint 和 pywin32")
+    return win32.DispatchEx("PowerPoint.Application")
 
-    必须用 DispatchEx：Dispatch 会**附加**到已有实例，而附加回来的对象 pywin32
-    常常解析不了成员——实测 2026-11-08 每次 Open 后取 pres.Slides 都抛
-    AttributeError('Open.Slides')，连 1 页的最小 pptx 也打不开，整条渲染链全挂。
-    DispatchEx 起独立实例，`pres.Slides.Count` 正常。
 
-    同时**不要**再遍历关闭已有 Presentation：DispatchEx 的实例本来就是空的，
-    而万一将来退回 Dispatch，那句循环会把用户自己打开的演示文稿一起关掉。
-    """
-    global _app
-    for attempt in (1, 2):
+def _export_libreoffice(pptx: Path, directory: Path, w: int, h: int, all_slides: bool) -> int:
+    """跨平台兜底：LibreOffice 转 PDF + pdftoppm 转 PNG + PIL 精确缩放到 (w, h)。"""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    pdftoppm = shutil.which("pdftoppm")
+    if not soffice or not pdftoppm:
+        raise RuntimeError("无 Windows PowerPoint COM，且未找到 soffice / pdftoppm 兜底工具")
+    from PIL import Image
+
+    pptx = pptx.resolve()
+    with tempfile.TemporaryDirectory(prefix="lo-render-", dir=directory,
+                                     ignore_cleanup_errors=True) as work:
+        work_dir = Path(work)
+        copy = work_dir / "source.pptx"
+        shutil.copyfile(pptx, copy)
+        import math, os, signal
+        lo_profile = (work_dir / "lo_profile").resolve()
+        env = {**os.environ, "HOME": str(work_dir)}
+
+        def _run_pg(cmd, timeout_s):
+            kw = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True, "env": env}
+            if os.name != "nt":
+                kw["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **kw)
+            try:
+                out, err = proc.communicate(timeout=timeout_s)
+                return proc.returncode, out, err
+            except subprocess.TimeoutExpired:
+                if os.name != "nt":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                proc.communicate()
+                raise RuntimeError(f"命令超时（{timeout_s}s）并已清理进程树: {cmd[0]}")
+
+        cmd_pdf = [soffice, "--headless", "--norestore", "--nofirststartwizard", "--nologo", "--nodefault",
+                   f"-env:UserInstallation={lo_profile.as_uri()}",
+                   "--convert-to", "pdf", "--outdir", str(work_dir), str(copy)]
+        rc1, out1, err1 = _run_pg(cmd_pdf, 55)
+        pdf = work_dir / "source.pdf"
+        if rc1 != 0 or not pdf.is_file():
+            raise RuntimeError(f"LibreOffice 转 PDF 失败: {(err1 or out1).strip()}")
+
+        prefix = work_dir / "page"
+        render_dpi = max(150, min(300, int(math.ceil(w / 13.3333))))
+        cmd_png = [pdftoppm, "-png", "-r", str(render_dpi)]
+        if not all_slides:
+            cmd_png += ["-f", "1", "-l", "1"]
+        cmd_png += [str(pdf), str(prefix)]
+        rc2, out2, err2 = _run_pg(cmd_png, 30)
+        if rc2 != 0:
+            raise RuntimeError(f"pdftoppm 转 PNG 失败: {(err2 or out2).strip()}")
+
+        pages = sorted(work_dir.glob("page-*.png"),
+                       key=lambda p: int(p.stem.rsplit("-", 1)[-1]) if p.stem.rsplit("-", 1)[-1].isdigit() else 0)
+        if not pages:
+            raise RuntimeError("pdftoppm 未产出任何 PNG")
+        for idx, src_png in enumerate(pages, 1):
+            target = directory / f"slide_{idx:03d}.png"
+            with Image.open(src_png) as im:
+                if im.size != (w, h):
+                    src_ar = im.width / max(1, im.height)
+                    dst_ar = w / max(1, h)
+                    if abs(src_ar - dst_ar) / max(dst_ar, 1e-6) > 0.02:
+                        raise RuntimeError(f"导出宽高比 {im.size} ({src_ar:.3f}) 与目标 {(w, h)} ({dst_ar:.3f}) 不一致，拒绝拉伸")
+                    im = im.convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
+                im.save(target, "PNG")
+        return len(pages)
+
+
+def _export(pptx: Path, directory: Path, w: int, h: int, all_slides: bool) -> int:
+    """复制源文件，防止 COM 返回同一路径下已经打开的旧版本；无 COM 时走 LibreOffice。"""
+    try:
+        app = dispatch()
+    except RuntimeError:
+        if win32 is None:
+            return _export_libreoffice(pptx, directory, w, h, all_slides)
+        raise
+    pptx = pptx.resolve()
+    with tempfile.TemporaryDirectory(prefix="source-", dir=directory,
+                                     ignore_cleanup_errors=True) as work:
+        copy = Path(work) / "source.pptx"
+        shutil.copyfile(pptx, copy)
+        pres = app.Presentations.Open(str(copy), ReadOnly=True, WithWindow=False)
         try:
-            app = win32.DispatchEx("PowerPoint.Application")
-            if attempt == 2:
-                print("[renderd] re-attached after kill", flush=True)
-            return app
-        except Exception as exc:
-            print(f"[renderd] dispatch failed ({exc}); killing POWERPNT", flush=True)
-            subprocess.run(["taskkill", "/F", "/IM", "POWERPNT.EXE"],
-                           capture_output=True)
-            time.sleep(1.5)
-    raise RuntimeError("PowerPoint 不可用")
-
-
-def get_app():
-    global _app
-    if _app is None:
-        _app = dispatch()
-    return _app
-
-
-def uniq_copy(src: str) -> tuple[str, str]:
-    global _serial
-    _serial += 1
-    d = tempfile.mkdtemp(prefix="rnd_")
-    dst = os.path.join(d, f"s{_serial}_{int(time.time() * 1000)}.pptx")
-    shutil.copyfile(src, dst)
-    return dst, d
+            count = pres.Slides.Count if all_slides else 1
+            for index in range(1, count + 1):
+                target = directory / f"slide_{index:03d}.png"
+                pres.Slides(index).Export(str(target), "PNG", w, h)
+                if not target.is_file() or not target.stat().st_size:
+                    raise RuntimeError(f"PowerPoint 没有导出第 {index} 页 PNG")
+        finally:
+            pres.Close()
+    return count
 
 
 def do_render(pptx: str, png: str, w: int, h: int) -> str:
-    if not os.path.exists(pptx):
-        return f"ERR no such pptx {pptx}"
-    tmp, d = uniq_copy(pptx)
-    out = os.path.normpath(os.path.abspath(png))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    # 不删旧图：沙箱的 safe-delete 会按"本回合删除次数"拦截（实测跑满 50 次后守护进程直接退出）。
-    # 改成导出到唯一临时名，再 os.replace 覆盖——重命名不是删除，且旧图不会冒充新结果。
-    stage = f"{out}.{int(time.time() * 1000)}.part.png"
-    t0 = time.perf_counter()
-    pres = None
-    try:
-        app = get_app()
-        pres = app.Presentations.Open(tmp, WithWindow=False)
-        pres.Slides(1).Export(stage, "PNG", w, h)
-    except Exception as exc:
-        global _app
-        subprocess.run(["taskkill", "/F", "/IM", "POWERPNT.EXE"], capture_output=True)
-        _app = None
-        return f"ERR {exc}"
-    finally:
-        try:
-            if pres is not None:
-                pres.Close()
-        except Exception:
-            pass
-        shutil.rmtree(d, ignore_errors=True)
-    if not os.path.exists(stage):
-        return "ERR PowerPoint 没产出 PNG（Export 静默失败）"
-    os.replace(stage, out)          # 原子替换，不产生删除计数
-    md5 = hashlib.md5(open(out, "rb").read()).hexdigest()[:12]
-    return f"OK\t{time.perf_counter() - t0:.3f}\t{md5}"
+    out = Path(png).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="render-", dir=out.parent,
+                                     ignore_cleanup_errors=True) as work:
+        directory = Path(work)
+        _export(Path(pptx), directory, w, h, all_slides=False)
+        (directory / "slide_001.png").replace(out)
+    digest = hashlib.md5(out.read_bytes()).hexdigest()[:12]
+    return f"OK\t{time.perf_counter() - start:.3f}\t{digest}"
 
 
 def do_renderall(pptx: str, outdir: str, w: int, h: int) -> str:
-    tmp, d = uniq_copy(pptx)
-    out_dir = os.path.normpath(os.path.abspath(outdir))
-    os.makedirs(out_dir, exist_ok=True)
-    t0 = time.perf_counter()
-    pres = None
+    out = Path(outdir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    start = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="render-", dir=out,
+                                     ignore_cleanup_errors=True) as work:
+        directory = Path(work)
+        count = _export(Path(pptx), directory, w, h, all_slides=True)
+        for picture in directory.glob("slide_*.png"):
+            picture.replace(out / picture.name)
+    return f"OK\t{time.perf_counter() - start:.3f}\t{count}"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (("render", "导出第 1 页 PNG"), ("renderall", "导出全部幻灯片")):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("pptx")
+        command.add_argument("output")
+        command.add_argument("width", type=int)
+        command.add_argument("height", type=int)
+    args = parser.parse_args()
     try:
-        app = get_app()
-        pres = app.Presentations.Open(tmp, WithWindow=False)
-        n = pres.Slides.Count
-        for i in range(1, n + 1):
-            pres.Slides(i).Export(os.path.join(out_dir, f"slide_{i:03d}.png"),
-                                  "PNG", w, h)
+        if args.command == "renderall":
+            result = do_renderall(args.pptx, args.output, args.width, args.height)
+        else:
+            result = do_render(args.pptx, args.output, args.width, args.height)
     except Exception as exc:
-        global _app
-        subprocess.run(["taskkill", "/F", "/IM", "POWERPNT.EXE"], capture_output=True)
-        _app = None
-        return f"ERR {exc}"
-    finally:
-        try:
-            if pres is not None:
-                pres.Close()
-        except Exception:
-            pass
-        shutil.rmtree(d, ignore_errors=True)
-    return f"OK\t{time.perf_counter() - t0:.3f}\t{n}"
-
-
-def _bgr(hexcolor: str) -> int:
-    """#RRGGBB -> PowerPoint 的 RGB() 整数（低字节是 R）。"""
-    h = hexcolor.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return r | (g << 8) | (b << 16)
-
-
-def do_merge(out: str, specs: list[str]) -> str:
-    """把多个单页 pptx 按顺序拼成一个 deck。
-
-    参数每项是 `路径|#RRGGBB`（背景色）。
-    **必须显式带背景**：实测 Slides.InsertFromFile 只搬形状，不搬幻灯片背景，
-    合并出来的 deck 底色会变成白（角落 255,255,255 vs 单页 230,241,252，MAE 5.9）。
-    """
-    out = os.path.normpath(os.path.abspath(out))
-    if not specs:
-        return "ERR no sources"
-    pairs = []
-    for sp in specs:
-        src, _, bg = sp.partition("|")
-        if not os.path.exists(src):
-            return f"ERR no such pptx {src}"
-        pairs.append((src, bg or None))
-    t0 = time.perf_counter()
-    deck = None
-    try:
-        app = get_app()
-        deck = app.Presentations.Add()
-        # 以第一页的页面尺寸为准（本套课件统一 13.333×7.5in = 960×540pt）
-        deck.PageSetup.SlideWidth = 960
-        deck.PageSetup.SlideHeight = 540
-        for src, bg in pairs:
-            deck.Slides.InsertFromFile(os.path.normpath(os.path.abspath(src)),
-                                       deck.Slides.Count, 1, 1)
-            if bg:
-                sl = deck.Slides(deck.Slides.Count)
-                sl.FollowMasterBackground = False
-                sl.Background.Fill.Solid()
-                sl.Background.Fill.ForeColor.RGB = _bgr(bg)
-        if os.path.exists(out):
-            # 不删：SaveAs 目标已存在时 PowerPoint 会覆盖；删除会被 safe-delete 计数
-            pass
-        deck.SaveAs(out)
-        n = deck.Slides.Count
-    except Exception as exc:
-        global _app
-        subprocess.run(["taskkill", "/F", "/IM", "POWERPNT.EXE"], capture_output=True)
-        _app = None
-        return f"ERR {exc}"
-    finally:
-        try:
-            if deck is not None:
-                deck.Close()
-        except Exception:
-            pass
-    return f"OK\t{time.perf_counter() - t0:.3f}\t{n}"
-
-
-class Handler(socketserver.StreamRequestHandler):
-    def handle(self):
-        for raw in self.rfile:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line:
-                continue
-            parts = line.split("\t")
-            cmd = parts[0]
-            t0 = time.perf_counter()
-            if cmd == "ping":
-                resp = f"PONG2\t{time.perf_counter() - t0:.3f}"   # 协议版本：改协议就改这个字面量
-            elif cmd == "quit":
-                self.wfile.write(b"BYE\n")
-                self.wfile.flush()
-                os._exit(0)
-            elif cmd == "render":
-                with LOCK:
-                    resp = do_render(parts[1], parts[2], int(parts[3]), int(parts[4]))
-            elif cmd == "merge":
-                with LOCK:
-                    resp = do_merge(parts[1], parts[2:])
-            elif cmd == "renderall":
-                with LOCK:
-                    resp = do_renderall(parts[1], parts[2], int(parts[3]), int(parts[4]))
-            else:
-                resp = f"ERR unknown cmd {cmd}"
-            self.wfile.write((resp + "\n").encode("utf-8"))
-            self.wfile.flush()
-
-
-class Server(socketserver.TCPServer):
-    # 必须是单线程：COM 是 STA，Python 线程里没 CoInitialize，
-    # 多线程会报「尚未调用 CoInitialize」；而主线程里 Attach 一次才是省时的关键。
-    allow_reuse_address = True
+        print(f"ERR {exc}", file=sys.stderr)
+        return 1
+    print(result)
+    return 0
 
 
 if __name__ == "__main__":
-    import argparse
-    # 最小 argparse：只为让 `--help` 打印用法后 exit 0。
-    # 以前这里没有参数解析，`--help` 会被忽略并**真的启动服务**（serve_forever）——
-    # 在自检/CI 里就是一个永不返回的命令。不带参数仍按原行为启动常驻服务。
-    argparse.ArgumentParser(
-        prog="renderd.py",
-        description="常驻渲染服务：COM 只 Attach 一次，本地 TCP 一句话协议"
-                    "（ping / render / renderall / merge / quit）。"
-                    "不带参数即启动；本脚本没有其它命令行选项。",
-    ).parse_args()
-
-    import pythoncom
-    pythoncom.CoInitialize()      # 主线程初始化 COM 套间，后续所有 Export 都在这里跑
-    # 端口被占 → 说明已有服务在跑，直接退出（幂等起服务）
-    s = socket.socket()
-    try:
-        s.connect((HOST, PORT))
-        s.close()
-        print("READY already-running", flush=True)
-        sys.exit(0)
-    except OSError:
-        pass
-    get_app()  # 预热：Attach 一次，之后每条请求都不再付这个成本
-    print(f"READY {HOST}:{PORT}", flush=True)
-    Server((HOST, PORT), Handler).serve_forever()
+    raise SystemExit(main())

@@ -1,26 +1,26 @@
-# ppt-shot-rebuild 2.57.4 · 离线包说明
+# ppt-shot-rebuild · 离线修订包
 
 把一页 PPT 截图重建成可编辑 `.pptx` 的工作流：
 
 ```
 S0 派活（spec 里给每个素材声明 `mask`；不要的元素直接从 `elements` 删掉——没有 `lane` 字段，代码从不读它）
   → S1 量测（人读参考图写 spec：框、字号、字重、色、对齐、行距；可先拿 extract 的粗框起步）
-  → S2 抠图（对声明了 `mask` 的素材按 mask 表自上而下挑第一条能过的；不写 `mask` = 走 matting）
+  → S2 抠图（所有独立素材均须显式声明 `mask`，按 mask 表选用对应路径；复杂人物/多色插画显式写 `mask: "cutout"` 走 matting）
   → S3 构建（cycle --mode delivery）                      ← 一条主链入口
-  → S4 目检（看 _check/verdict.json 的 5 条布尔 + 眼睛扫错字/遮挡/接缝）
-  → S5 修正（2.42.0 起**自动收敛已退役**：不达标由人改，`size_probe` 做字号精确比对）
-  → S6 交付（四行说明）→ deck（多页合成一份）
+  → S4 目检（自动验收后与原图逐项核对文字、数据、层级、遮挡和接缝）
+  → S5 修正（按问题修改素材或 spec。有限的纯文字溢出可由主链处理）
+  → S6 交付（说明可编辑范围与明显的近似）→ deck（多页合成一份）
 ```
 
 判据只有一处：`_check/verdict.json` 的 **5 条布尔 + 人眼目检**；能不能交看同一份文件里的
-`deliverable`（`ready` / `rework` / `reject`）与退出码。
+`deliverable`（`ready` / `rework` / `reject`）与退出码。这里的 `ready` 表示自动检查通过。原图覆盖检测状态见 `_check/cycle.json` 的 `reference_review`。
 素材 `assetcheck` 的 WARN **不拦交付，但每次交付都会在终端点名**（`WARN x 条 / 已签 y 条 / 未签 z 条`）。
-人看过图可以写 `reviewed_on_bg` 留痕；`locked_reason` 是"cover 差属口径问题"的豁免，不算目检签字。
-背景不做机器判定（`solid` 页由 `look` 查但不进裁决，渐变页不判）。
+换底检查过素材后可写 `reviewed_on_bg` 留痕。`locked_reason` 用于记录明确接受的重叠。
+仅重建前景元素，不生成画布背景，留白供套用母版；需要保留的局部底图或插画作为透明独立素材放置。
 
 `cycle` 按依赖复用有效报告：成品与配置没变就不重建、不重渲；只改文字颜色不会重抠素材；只改 JSON 缩进不会让报告失效。
 2.42.0 起 `verify` / `autocorrect` / `io_gate` / `residual` / `edit_quality` 全部退役，
-`cycle` 不再有 `--diagnostics` / `--profile` 两个开关，主链就是一条。
+`cycle` 已移除旧版诊断与配置开关（`diagnostics` / `profile`），主链就是一条。
 
 **硬边界**：不调用生图模型补画/重绘/替换素材；不生成、不导入 SVG，也不用它做中间转换。文字/形状/线条走 PPT 原生对象，素材只来自原图裁剪、抠图、掩膜、羽化与透明 PNG。
 
@@ -30,19 +30,19 @@ S0 派活（spec 里给每个素材声明 `mask`；不要的元素直接从 `ele
 
 | 项 | 要求 | 不满足的后果 |
 |---|---|---|
-| 操作系统 | Windows 10 / 11 | 渲染与对账走 PowerPoint COM，macOS / Linux 不可用 |
-| PowerPoint | **桌面版 Microsoft PowerPoint** | 没有它就没有渲染与对账，`cycle --mode delivery` 的闭环跑不通；WPS 不能替代（`build` / `deck` 仍可用） |
+| 操作系统 | Windows 10 / 11（推荐） / Linux / macOS | Windows 优先走 PowerPoint COM；Linux/macOS 自动回落 LibreOffice（`soffice`）+ `pdftoppm` |
+| PowerPoint / LibreOffice | **桌面版 Microsoft PowerPoint**（或 Linux/macOS 的 LibreOffice + `pdftoppm`） | 两者都缺时无法渲染与对账（`build` / `deck` 仍可用）；WPS 不能替代 COM；非桌面 PowerPoint 渲染后建议在桌面 PowerPoint 复核字体宽度 |
 | Python | 3.10+，64 位 | 语法与 onnxruntime 依赖 |
 | 磁盘 | 不用 matting：≥ 20 MB；要 matting：再留 88 MB 给模型 | 空间不足时装不完依赖，或模型加载失败 |
 
 ## 二、安装（4 步）
 
-1. 解压，把顶层目录改名为 `ppt-shot-rebuild`，放到 `%USERPROFILE%\.workbuddy\skills\`
+1. 解压到可访问的目录。从包含 `SKILL.md` 的目录运行命令。
 2. `<PY> -m pip install -r requirements.txt`
-   （pillow / python-pptx / lxml / numpy / opencv / rapidocr / onnxruntime / pywin32 / **scipy**）
+   （pillow / python-pptx / lxml / numpy / opencv / rapidocr / onnxruntime；Windows 额外安装 `pywin32`）
    **`<PY>` 指装了这些依赖的那个解释器**（venv 或系统 Python 都行）。本机 PATH 上的 `python`
    可能没装 python-pptx——直接用它会 `ModuleNotFoundError`，`cycle` 会以退出码 2 拒绝。
-3. 抠图模型（**只有 `mask:cutout` 用**）：`birefnet-lite-640-fp16.onnx`，**88 MB，默认不随包分发**
+3. 抠图模型（**只有 `mask:cutout` 用**）：`birefnet-lite-640-fp16.onnx`（约 88 MB，完整离线包内含，瘦身包可省略）
    （瘦身说明见 §六）。放 `models/` 或设 `PPT_MATTE_MODEL=<绝对路径>` 都行；不放也能装完、
    只是 `mask:cutout` 那一条做不了。单块约 5s。
 4. 首次联网一次：`extract.py` 第一次运行会下载 OCR 模型（约 15 MB），之后离线可用。
@@ -56,36 +56,33 @@ S0 派活（spec 里给每个素材声明 `mask`；不要的元素直接从 `ele
 # 素材路径（不需要模型）：应输出 OK / 待抠块数
 <PY> scripts/fastcut.py --spec <spec.json> --image <reference.png> --outdir <out>
 
-# 渲染对账（需要 PowerPoint + pywin32）：应产出 rendered.png / overlay.png
-<PY> scripts/delivery/renderd.py            # 常驻渲染服务，一次 Attach
+# 渲染对账（Windows 走 PowerPoint + pywin32，Linux/macOS 回落 LibreOffice + pdftoppm）：应产出 rendered.png / overlay.png
 <PY> scripts/look.py --spec <spec.json> --pptx <out.pptx> --reference <reference.png> --outdir <look>
 ```
 
+渲染使用有超时的独立 Python 进程，PowerPoint 只读打开临时副本。渲染失败时可关闭挡住导出的对话框后重试。
+
 ## 四、能力与边界
 
-- **能做**：文字与原生形状重建（7 种预设 + `freeform` 任意多边形）、素材 8 条 α 路径（`rect` 整块留图 / `feather` 羽化 / `rectmask` 矩形掩膜 / `pictogram` 图元 / `flat` 平涂 / `chroma` 色键 / `circle` 圆形 / `duotone` 单色压彩底，即 `fastcut.MASK_KINDS` 全部八项）+ matting、
+- **能做**：文字与原生形状重建（20 种预设 + `freeform` 任意多边形 + `line` 连线）、7 类数据图表（`radar` / `pareto` / `column` / `bar` / `line` / `pie` / `scatter`，支持原生可编辑 Excel 图表与纯矢量双模式，并支持 `deck.py` 多页合并）、以及 `block_arc`/`pie` 精确起止角度与斜线连线能力（支持 1:1 照图复刻任意定制版式的鱼骨图、甘特图、PDCA、仪表盘与泳道图）、素材 8 条 α 路径（`rect` 整块留图 / `feather` 羽化 / `rectmask` 矩形掩膜 / `pictogram` 图元 / `flat` 平涂 / `chroma` 色键 / `circle` 圆形 / `duotone` 单色压彩底，即 `fastcut.MASK_KINDS` 全部八项）+ matting、
   每元素决策记录、依赖键失效、单页 delivery 闭环、
   多页合并、文档↔代码一致性检查。
 - **只重建可编辑元素**：容器、形状、线条、文字，以及参与构图、需要独立移动的主体素材（人物、图标、徽标）。
-- **三样原生能力**（都写在 `containers` 段，字段见 `SKILL.md` §1）：连线（实线 / 虚线 / 点线 + 起止箭头）、任意元素旋转（0~360°）、原生表格（行列 / 表头加粗 / 行高列宽 / 框线开关，**默认无框线**）。
-- **不能做**：没有 PowerPoint 就没有渲染对账（其余步骤照常）；没有模型时 matting 那条不可用；
-  背景只接受 solid / gradient，
-  图片底直接拒绝；`>90%` 画布的容器也拒绝（环境不许画进内容层）。
-  **参考图上的背景装饰（医生、器械、六边形、柔光、杂色底纹）一律不重建**——它们不是可编辑元素，
-  裁片只会带进参考图的文字残影；这部分差异不重建、也不参与验收（残差报告已随 `residual` 退役）。
-- **已知下界**：描边/圆角/柔边阴影/光晕测不出，只能估（详见 `SKILL.md` §4）。
+- **三样原生能力**（线条和表格写在 `containers`，旋转可用于各类对象，字段见 `references/spec.md`）：连线（实线 / 虚线 / 点线 + 起止箭头）、任意元素旋转（0~360°）、原生表格（行列 / 表头加粗 / 行高列宽 / 框线开关，**默认无框线**）。
+- **不能做**：无 PowerPoint 且无 LibreOffice/`pdftoppm` 时无法渲染对账（其余步骤照常）；没有模型时 matting 那条不可用；
+  仅重建前景，不生成画布背景（旧 `spec.json` 中的 `background` 字段会被忽略）；
+  `>90%` 画布的容器直接拒绝（禁止把整页环境画进内容层）。
+  需要保留的照片或插画可分离为透明素材，按实际层序置于内容下方。底纹与原文重叠时，检查文字残影及接缝。
+- **已知下界**：描边/圆角/柔边阴影/光晕测不出，只能估（见 `references/delivery.md`）。
 
 ## 五、体积构成
 
 | 部分 | 大小 |
 |---|---|
-| 脚本 + 文档 + tests（不含 `models/`） | 约 0.8 MB（2026-11-09 清理后实测 802,590 字节；清理前 1.6 MB，多出来的部分是 `__pycache__` 与 `_archive/`） |
+| 脚本 + 文档（不含 `models/`） | 约 0.8 MB（不含 `tests/` 与 `__pycache__`） |
 | `models/birefnet-lite-640-fp16.onnx`（可整目录排除，见 §六） | 88 MB（92,467,487 字节） |
 
-> `_archive/`（历史版本快照）已于 2026-11-09 删除：它不被任何代码路径引用，README 旧版自己也标着"可删"。
-> 压缩备份放在工作区 `_skill清理-20261109/_archive-20261109-backup.zip`（584 KB），skill 内不再保留。
-
-## 六、分发时怎么瘦身（模型不进包）
+## 六、可选的瘦身分发
 
 **`models/` 整个目录可以直接从分发包里排除：93 MB → 约 0.8 MB**（2026-11-09 实测：总计 93,270,077 字节，
 其中 `models/` 92,467,487 字节）。删掉或排除它不影响任何脚本的启动，也不影响除 matting 以外的任何一条 α 路径——
@@ -145,5 +142,5 @@ S0 派活（spec 里给每个素材声明 `mask`；不要的元素直接从 `ele
 
 **要看变化，看这三个地方：**
 1. `look/rendered.png` 的 md5 —— 渲染图不带容器元数据，变了才是真的画面变了；
-2. 结构层：`_check/look.json` 的 `fails` 清单 + `size_probe.py` 的字号比对结果，逐页比这两样；
+2. 结构层：`_check/look.json` 的 `fails` 清单与 `_check/verdict.json` 的 5 条布尔结果，逐页比这两样；
 3. 确要逐 part 比 pptx：解 zip 后比内部 part 的 md5（42 个全等 = 内容没变）。

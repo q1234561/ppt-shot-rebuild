@@ -34,7 +34,6 @@ import datetime as _dt
 import json
 import math
 import os
-import socket
 import subprocess
 import sys
 import tempfile
@@ -46,12 +45,12 @@ SKILL = HERE.parent.parent
 sys.path.insert(0, str(SKILL / "scripts"))
 sys.path.insert(0, str(HERE))
 import impose
+import python_child
 import specmerge
 import report_state as rs
 import verdict as vd
 
 PY = sys.executable
-HOST, PORT = "127.0.0.1", 8731
 
 # ---------------------------------------------------------------- 溢出求解（常量）
 # 降字号超过这个幅度就交人工（S5b）：肉眼可辨的变小属**版式决策**，不替用户定。
@@ -197,12 +196,24 @@ class _Ctx:
             inputs_md5 = rs.page_inputs_digest(self.page, self.spec_path)
         except Exception:                     # noqa: BLE001——收尾阶段不许因此崩掉
             inputs_md5 = None
+        verdict = None
+        if not partial:
+            if state_ == "error":
+                # A failed build/render can leave either no output or last run's output.
+                # Neither supplies evidence about this run.
+                verdict = vd.collect()
+            else:
+                try:
+                    verdict = _verdict_now(self.spec_path, self.check_dir, self.look_dir,
+                                           self.png_path, self.out_path, self.a.mode,
+                                           self.inv, self.W, self.H)
+                except Exception as exc:
+                    self.fix("verdict", f"读取验收证据失败：{exc}")
+                    state_ = "error"
+                    verdict = vd.collect()
         return _finish(self.page, self.check_dir, self.a.mode, state_, self.phases, self.to_fix,
                        self.renders, time.perf_counter() - self.t_all,
-                       verdict=None if partial else
-                       _verdict_now(self.spec_path, self.check_dir, self.look_dir,
-                                    self.png_path, self.out_path, self.a.mode,
-                                    self.inv, self.W, self.H),
+                       verdict=verdict,
                        partial=partial, only=sorted(self.only) if partial else None,
                        out_path=self.out_path, inputs_md5=inputs_md5)
 
@@ -218,53 +229,10 @@ class _Ctx:
 def run(cmd: list, timeout: float = 300.0) -> tuple[int, str, float]:
     t0 = time.perf_counter()
     try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout)
-        return r.returncode, (r.stdout or "") + (r.stderr or ""), time.perf_counter() - t0
+        r = python_child.run(cmd[1:], timeout=timeout)
+        return r.returncode, r.stdout + r.stderr, time.perf_counter() - t0
     except subprocess.TimeoutExpired as exc:
         return 124, f"TIMEOUT {timeout}s：{exc}", time.perf_counter() - t0
-
-
-def _ping() -> bool:
-    s = socket.socket()
-    s.settimeout(1.5)
-    try:
-        s.connect((HOST, PORT))
-        s.sendall(b"ping\n")
-        return s.recv(64).startswith(b"PONG2")
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
-def ensure_daemon(log_path: Path | None = None) -> None:
-    log_path = Path(log_path) if log_path else Path.cwd() / "_check" / "renderd.log"
-    if _ping():
-        return
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    lf = open(log_path, "a", encoding="utf-8")
-    lf.write(f"\n--- cycle ensure_daemon {time.strftime('%Y-%m-%d %H:%M:%S')} · {PY} ---\n")
-    lf.flush()
-    subprocess.Popen([PY, str(HERE / "renderd.py")], stdout=lf, stderr=lf)
-    for _ in range(80):
-        if _ping():
-            return
-        time.sleep(0.1)
-    raise RuntimeError(f"渲染服务起不来（解释器 {PY}，日志 {log_path}）")
-
-
-def render(pptx: Path, png: Path, w: int, h: int, log_path: Path | None = None) -> tuple[float, str]:
-    ensure_daemon(log_path)
-    s = socket.socket()
-    s.settimeout(90)
-    s.connect((HOST, PORT))
-    s.sendall(f"render\t{pptx}\t{png}\t{w}\t{h}\n".encode("utf-8"))
-    resp = s.recv(4096).decode("utf-8", "replace").strip()
-    s.close()
-    parts = resp.split("\t")
-    if parts[0] != "OK":
-        raise RuntimeError(f"渲染失败：{resp}")
-    return float(parts[1]), parts[2]
 
 
 def _json(path: Path) -> dict | None:
@@ -498,23 +466,19 @@ def _stage_preflight(ctx: _Ctx) -> int | None:
             return 1
         old_rows = {i.get("id"): i for i in _prev_items}
         have_ids = set(old_rows)
-    # 悬空 src（override 指着一个已被删掉的文件）也在这里清掉：那个文件本来就该由 fastcut
-    # 重生成，留着只会让 plan 报 "src 文件不存在"，而人得跳出去手工删一遍。
-    # 基准与 inventory.check 一致（页目录 + 上一级）：只认页目录会把"相对整套根"的合法 src
-    # 误判成悬空删掉，逼 fastcut 重抠一遍（matting 约 3min/块）。
+    # 只有确定来自自动生成的悬空路径能自动清理。保留人工来源和来源未核验的路径，
+    # 让素材阶段指出缺失文件，避免在还没核验前把人工素材改成自动生成。
+    src_meta = (ov_raw.get("_meta") or {}).get("asset_sources") or {}
     dropped = []
     for eid, rec in (ov_raw.get("assets") or {}).items():
         src = (rec or {}).get("src")
-        if src:
-            p = Path(src)
-            found = p.exists() if p.is_absolute() else ((d / p).exists() or (d.parent / p).exists())
-            if not found:
-                rec.pop("src", None)
-                ((ov_raw.get("_meta") or {}).get("asset_sources") or {}).pop(eid, None)
-                dropped.append(eid)
+        origin = src_meta.get(eid) or {}
+        if src and origin.get("generated") and not origin.get("adopted") and not rs._resolve_src(d, src):
+            rec.pop("src")
+            src_meta.pop(eid)
+            dropped.append(eid)
     if dropped:
-        (d / "override.json").write_text(
-            json.dumps(ov_raw, ensure_ascii=False, indent=1), encoding="utf-8")
+        _write_atomic(d / "override.json", ov_raw)
         print(f"  NOTE 清掉 {len(dropped)} 条悬空 src（{', '.join(dropped)}），交给 fastcut 重生成")
     existed = inv_path.exists()
     if not existed or have_ids != want_ids:
@@ -522,7 +486,10 @@ def _stage_preflight(ctx: _Ctx) -> int | None:
         # 所以必须点名，不能只说"已重建"。
         lost = [eid for eid in sorted(have_ids - want_ids)
                 if any((old_rows.get(eid) or {}).get(k) for k in HUMAN_FIELDS)]
-        run([PY, HERE / "inventory.py", "--page", page, "--write"], 120)
+        rc, out, _ = run([PY, HERE / "inventory.py", "--page", page, "--write"], 120)
+        if rc:
+            print(f"REFUSED: inventory.json 生成失败：{out.strip() or f'rc={rc}'}")
+            return 1
         note = f"  NOTE inventory.json {'缺失' if not existed else '与派生集合不同步'}，已按 spec+override 重建"
         if lost:
             note += f"；以下 id 的人工字段随之消失：{', '.join(lost)}"
@@ -540,7 +507,8 @@ def _stage_assets_provenance(ctx: _Ctx) -> None:
     ctx.inv, ctx.ov_path = inv, ov_path
     meta = (ov.get("_meta") or {})
     src_meta = dict(meta.get("asset_sources") or {})
-    regen_fast, regen_cut, unverified = [], [], []
+    regen_fast, regen_cut = [], []
+    unverified, missing = {}, {}
     for el in view.get("assets") or []:
         eid = el.get("id")
         mask = str(el.get("mask") or "cutout")
@@ -548,91 +516,100 @@ def _stage_assets_provenance(ctx: _Ctx) -> None:
         # 永远不生成 PNG → build 报 MISS。fastcut 早就支持 rect（整块裁、不切 α），
         # 只是调度层把它漏了。现在与其它 mask 一样进 regen 列表。
         key = rs.asset_gen_key(spec_path, el)
-        rec = src_meta.get(eid)
-        if not el.get("src"):
-            (regen_cut if mask == "cutout" else regen_fast).append(eid)
-        elif not rec or not rec.get("src_md5"):
-            # 没有来源记录、或只有旧记录没有内容摘要：都按“来源不明”处理，
-            # 由人核验后 --adopt-assets 采纳，或删 src 让 cycle 重生成。
-            unverified.append(eid)
+        rec = src_meta.get(eid) or {}
+        regen = regen_cut if mask == "cutout" else regen_fast
+        src = el.get("src")
+        if not src:
+            regen.append(eid)
+            continue
+        p_src = rs._resolve_src(spec_path.parent, src)
+        cur_md5 = rs.file_digest(p_src) if p_src else None
+        changed = rec.get("key") != key or rec.get("src_md5") != cur_md5
+        if ctx.a.force and not rec.get("adopted") and rec.get("generated"):
+            regen.append(eid)
+            continue
+        is_shared_src = bool(src) and (str(src).startswith("..") or Path(str(src)).is_absolute())
+        if cur_md5 and (is_shared_src or ctx.a.adopt_assets):
+            if changed or rec.get("generated"):
+                unverified[eid] = {"key": key, "adopted": True, "generated": False, "src_md5": cur_md5}
+            continue
+        if not changed and cur_md5:
+            continue
+        if not rec.get("adopted") and (rec.get("generated") or rec.get("src_md5")):
+            # 生成产物随输入或文件变化自动重建（含上一轮部分失败但已登记 generated 的条目）。
+            regen.append(eid)
+        elif not cur_md5:
+            missing[eid] = src
         else:
-            p_src = Path(el["src"])
-            p_src = p_src if p_src.is_absolute() else (spec_path.parent / p_src)
-            cur_md5 = rs.file_digest(p_src)
-            if rec.get("key") != key:
-                # 生成输入变了 → 必须重生成。但**人工采纳过的不覆盖**：那份文件是人放进去的，
-                # 自动重抠会把它盖掉（matting 约 3min/块，重跑也回不来）。转为待核对，
-                # 由人用 --adopt-assets 重新采纳，或删 src 让 cycle 重生成。
-                if rec.get("adopted"):
-                    unverified.append(eid)
-                else:
-                    (regen_cut if mask == "cutout" else regen_fast).append(eid)
-            elif rec.get("src_md5") != cur_md5:
-                # 输入没变但素材文件被改过 → 按当前输入重生成，不沿用被改的文件
-                (regen_cut if mask == "cutout" else regen_fast).append(eid)
+            # 人工采纳的文件改了或输入变了，交回人工复核，保留当前文件。
+            unverified[eid] = {"key": key, "adopted": True, "src_md5": cur_md5}
 
     t0 = time.perf_counter()
-    if ctx.a.adopt_assets and unverified:
-        for eid in unverified:
-            el = next((e for e in view.get("assets", []) if e.get("id") == eid), None)
-            if el:
-                p_src = Path(el["src"])
-                p_src = p_src if p_src.is_absolute() else (spec_path.parent / p_src)
-                src_meta[eid] = {"key": rs.asset_gen_key(spec_path, el), "adopted": True,
-                                 "src_md5": rs.file_digest(p_src)}
+    adopted_count = len(unverified) if ctx.a.adopt_assets else 0
+    if adopted_count:
+        src_meta.update(unverified)
         ov.setdefault("_meta", {})["asset_sources"] = src_meta
-        ov_path.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
-        ctx.phase("assets:provenance", "executed", f"采纳历史素材 {len(unverified)} 项（当前输入已核验）",
-                  time.perf_counter() - t0)
-        unverified = []
-    elif unverified:
-        msg = (f"素材来源未记录（{', '.join(unverified[:6])}）：先核验，或 --adopt-assets 采纳现状，"
-               f"或删除 src 让 cycle 重生成")
+        _write_atomic(ov_path, ov)
+    pending = []
+    if missing:
+        names = ", ".join(f"{eid} ({src})" for eid, src in missing.items())
+        pending.append(f"指定的素材文件缺失：{names}。恢复文件或删除 src 后重生成")
+    if unverified and not adopted_count:
+        names = ", ".join(unverified)
+        pending.append(f"素材来源待核验（{names}）：确认后用 --adopt-assets 采纳当前文件，或删除 src 后重生成")
+    for msg in pending:
         ctx.fix("assets", msg, blocking=(ctx.a.mode == "delivery"))
-        ctx.phase("assets:provenance", "skipped", msg, time.perf_counter() - t0)
+    if pending:
+        ctx.phase("assets:provenance", "unproven", "；".join(pending), time.perf_counter() - t0)
+    elif adopted_count:
+        ctx.phase("assets:provenance", "executed", f"已按显式参数采纳 {adopted_count} 项素材",
+                  time.perf_counter() - t0)
     else:
         ctx.phase("assets:provenance", "reused", "素材来源摘要齐全", time.perf_counter() - t0)
 
     if regen_fast or regen_cut:
         t0 = time.perf_counter()
         ok = True
+        ok_fast = False
+        ok_cut = False
         no_model = False
         if regen_fast:
             rc, out, _ = run([PY, SKILL / "scripts" / "fastcut.py", "--spec", spec_path,
                               "--image", ref_path, "--outdir", d / "assets",
                               "--force-ids", ",".join(regen_fast)], 300)
-            ok = ok and rc == 0
+            ok_fast = (rc == 0)
+            ok = ok and ok_fast
             if rc != 0:
-                ctx.fix("assets", f"fastcut 重生成失败：{out.strip()[-300:]}")
+                ctx.fix("assets", f"fastcut 重生成失败：{out.strip()[:600]}")
         if regen_cut:
             rc, out, _ = run([PY, SKILL / "scripts" / "cutout.py", "--spec", spec_path,
                               "--image", ref_path, "--outdir", d / "assets",
                               "--force-ids", ",".join(regen_cut)], 600)
-            ok = ok and rc == 0
+            ok_cut = (rc == 0)
+            ok = ok and ok_cut
             if rc == EXIT_NO_MODEL:
-                # 缺模型是"可修复的拒绝"，不是"素材生成失败"：那段指引 1061 字符 / 16 行，
-                # 而关键信息全在**头部**（REFUSED 那行、"这是什么/去哪拿/没它怎样"），
-                # `[-300:]` 只留尾部 → 人看到的是一段切在词中间的路径残渣，指引等于白写。
-                # 所以全文照打，blocking 里只留一句能照着做的摘要指向它。
                 no_model = True
                 print(out.strip(), flush=True)
                 ctx.fix("assets", "cutout 需要抠图模型，当前四档都没找到（完整指引见上方）；"
                                   "放好模型或设 PPT_MATTE_MODEL 后重跑，或用 fastcut 的 mask 绕开")
             elif rc != 0:
-                ctx.fix("assets", f"cutout 重生成失败：{out.strip()[-300:]}")
-        if ok:
-            ov = specmerge.load(ov_path)
-            view = rs.merged_view(spec_path)
-            src_meta = dict((ov.get("_meta") or {}).get("asset_sources") or {})
-            for eid in regen_fast + regen_cut:
-                el = next((e for e in view.get("assets", []) if e.get("id") == eid), None)
-                if el and el.get("src"):
-                    p_src = Path(el["src"])
-                    p_src = p_src if p_src.is_absolute() else (spec_path.parent / p_src)
-                    src_meta[eid] = {"key": rs.asset_gen_key(spec_path, el),
-                                     "src_md5": rs.file_digest(p_src), "generated": True}
+                ctx.fix("assets", f"cutout 重生成失败：{out.strip()[:600]}")
+        ov = specmerge.load(ov_path)
+        view = rs.merged_view(spec_path)
+        src_meta = dict((ov.get("_meta") or {}).get("asset_sources") or {})
+        meta_dirty = False
+        succeeded_ids = (regen_fast if ok_fast else []) + (regen_cut if ok_cut else [])
+        for eid in succeeded_ids:
+            el = next((e for e in view.get("assets", []) if e.get("id") == eid), None)
+            if el and el.get("src"):
+                p_src = rs._resolve_src(spec_path.parent, el["src"])
+                src_meta[eid] = {"key": rs.asset_gen_key(spec_path, el),
+                                 "src_md5": rs.file_digest(p_src) if p_src else None,
+                                 "generated": True}
+                meta_dirty = True
+        if meta_dirty:
             ov.setdefault("_meta", {})["asset_sources"] = src_meta
-            ov_path.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
+            _write_atomic(ov_path, ov)
         # 阶段表也要能看出根因：只写 "cutout 1 / 0" 时，人看不出这是缺模型还是抠图失败。
         _done = f"fastcut {len(regen_fast)} / cutout {len(regen_cut)}"
         ctx.phase("assets:regenerate", "executed" if ok else "error",
@@ -667,7 +644,7 @@ def _stage_normalize(ctx: _Ctx) -> None:
     # 2026-11-10 删掉了第三条回落：`SKILL/templates/deck.json`。那是旧客户的九页清单，
     # 留着会让"没有声明"的项目悄悄套上别人的页名与角色——声明错了没人看得见，
     # 而且它随技能版本变，等于把一份客户数据当成了全局默认值。
-    # 那份原件现在在 `tests/fixtures/deck-9pages.json`，只作夹具与示例，谁都不许当缺省回退。
+    # 不设默认回退配置，必须显式声明。
     import roles as _roles
     deck_path = None
     for cand in (Path(ctx.page) / "deck.json", Path(ctx.page).parent / "deck.json"):
@@ -677,13 +654,15 @@ def _stage_normalize(ctx: _Ctx) -> None:
     if deck_path is None:
         ctx.phase("normalize", "skipped",
                   f"这套没有 deck.json（找过 {Path(ctx.page).name}/ 与上一级）——没角色声明就不做归一；"
-                  f"要归一请在整套根写 deck.json（示例见 tests/fixtures/deck-9pages.json，照抄结构、换成自己的页）",
+                  f"要归一请在整套根写 deck.json（按 roles.py 声明 pages 与各页角色）",
                   time.perf_counter() - t0)
         return
     deck = _roles.load_deck(deck_path)
     page_key = Path(ctx.page).resolve().name
+    spec_data = json.loads(Path(ctx.spec_path).read_text(encoding="utf-8"))
+    decl = _roles.infer_page_roles(_roles.spec_ids(spec_data), deck["roles"].get(page_key) or {})
     # 写入只有一处：impose.apply_page（读→归一→写）。cycle 不自己写 spec。
-    changes, notes = impose.apply_page(Path(ctx.page), deck["roles"].get(page_key) or {}, c)
+    changes, notes = impose.apply_page(Path(ctx.page), decl, c)
     if not changes:
         ctx.phase("normalize", "pass", f"符合规范（例外 {len(notes)} 条）", time.perf_counter() - t0)
         return
@@ -761,8 +740,8 @@ def _stage_overflow(ctx: _Ctx) -> None:
     for m in solved["manual"]:
         ctx.fix("overflow", m["why"], blocking=False)
     for eid in solved["unsolvable"]:
-        ctx.fix("overflow", f"{eid} 溢出但闭式解退化（adv_eff ≤ BOX_PAD_EM）——"
-                       f"改框宽或改文案，字号解不出来", blocking=False)
+        ctx.fix("overflow", f"{eid} 溢出且没有可自动应用的字号解。请调整文本框、文案或字符段样式",
+                blocking=False)
     if solved["advice"]:
         ctx.fix("overflow", solved["advice"], blocking=False)
     # 降过字号的块：自动收敛退役后已没有下游消费者（`bad_items` 随 verify 一起退役），
@@ -784,9 +763,14 @@ def _stage_overflow(ctx: _Ctx) -> None:
         for e in _plan_errs:
             ctx.fix("plan", e)
         still = [e for e in _plan_errs if "溢出风险" in e]
-        ctx.phase("overflow-check", "pass" if not still else "fail",
-                  "溢出复核：spec_lint 重跑无溢出（闭式解与判据自洽）" if not still
-                  else f"溢出复核仍有 {len(still)} 处：" + "；".join(still[:2]), secs)
+        if rc and not _plan_errs:
+            reason = out.strip().splitlines()[-1] if out.strip() else (why or f"rc={rc}")
+            ctx.phase("overflow-check", "error", reason, secs)
+            ctx.fix("plan", reason)
+        else:
+            ctx.phase("overflow-check", "pass" if not still else "fail",
+                      "溢出复核：spec_lint 重跑无溢出（闭式解与判据自洽）" if not still
+                      else f"溢出复核仍有 {len(still)} 处：" + "；".join(still[:2]), secs)
         for p in ctx.phases:
             if p["name"] == "plan":
                 p["status"], p["secs"] = "executed", round(p["secs"] + secs, 2)
@@ -872,15 +856,14 @@ def _stage_look(ctx: _Ctx) -> bool:
                              "--pptx", out_path, "--reference", ref_path,
                              "--outdir", look_dir], 300)
         ctx.renders["normal"] += 1
-        if rc == 2 or (rc != 0 and not png_path.exists()):
-            # rc==2 是 look.py 的"没渲染出来"；旧实现只看"png 不存在"，于是盘上留着
-            # 上一轮的 rendered.png 时，渲染失败会被当成"五条通过"（2026-11-09 实测）。
-            ctx.phase("look", "error", out.strip()[-400:], secs)
-            ctx.fix("look", "渲染失败：本次没有产出新的渲染图（盘上的旧图不算数）")
+        fails = [ln for ln in out.splitlines() if ln.startswith("FAIL")]
+        if not png_path.exists() or rc not in (0, 1) or (rc == 1 and not fails):
+            reason = out.strip()[-400:] or f"没有产出有效渲染证据（rc={rc}）"
+            ctx.phase("look", "error", reason, secs)
+            ctx.fix("look", f"渲染失败：{reason}")
             ctx.state = "error"
         else:
-            fails = [ln for ln in out.splitlines() if ln.startswith("FAIL")]
-            ctx.phase("look", "executed", f"{len(fails)} 条 FAIL" if fails else "五条通过", secs)
+            ctx.phase("look", "executed", f"{len(fails)} 条 FAIL" if fails else "渲染与成品检查通过", secs)
             for f in fails:
                 ctx.fix("look", f.replace("FAIL ", ""))
             # 把渲染结果写进 build 报告，供 gates 复用（含 png md5）。
@@ -916,7 +899,7 @@ def _stage_presence(ctx: _Ctx) -> None:
         # 崩掉的闸不会产出 errors；不补这一条，error 阶段就只剩一个标签，
         # 裁决看不到它，preview 会带着洞返回 ready（2026-11-07 实测）。
         if rc != 0 and not perrs:
-            ctx.fix("presence", pwhy or "gates presence 失败")
+            ctx.fix("presence", out.strip().splitlines()[-1] if out.strip() else (pwhy or "gates presence 失败"))
     for e in perrs:
         ctx.fix("presence", e)
 
@@ -944,7 +927,7 @@ def _stage_editable(ctx: _Ctx) -> None:
             if rc != 0:
                 rep = rd.get("report") or {}
                 tail = out.strip().splitlines()[-1] if out.strip() else "见输出"
-                if rep:
+                if rep and rc != python_child.EXIT_LOG_DECODE:
                     ctx.fix("editability", f"疑似贴图 {rep.get('suspect')} 块")
                 else:
                     ctx.fix("editability", tail)
@@ -984,7 +967,8 @@ def _stage_coverage(ctx: _Ctx) -> None:
     hint = str(j.get("verdict_hint") or "")
     skipped = ((j.get("boxes_basis") or {}).get("skipped") or [])
 
-    if rc not in (0, 1) or st not in ("pass", "fail", "unproven"):
+    expected_rc = {"pass": 0, "unproven": 0, "fail": 1}
+    if st not in expected_rc or rc != expected_rc[st]:
         tail = ((out or "").strip().splitlines() or ["无输出"])[-1][:200]
         why = "没产出新报告" if rc == 0 else f"rc={rc}"
         ctx.phase("coverage", "error", f"覆盖率检查没跑成（{why}）：{tail}", secs)
@@ -1055,13 +1039,19 @@ def _stage_promote(ctx: _Ctx) -> None:
     # 必须放在 finish 之前、且**紧接一次 plan 重刷**：spec 的 md5 一变，plan 报告立刻 stale，
     # 而 _verdict_now 读到 stale 会把 plan_errors 当成空 → 文字压图/出界两条证据凭空消失（假绿）。
     page, spec_path = ctx.page, ctx.spec_path
-    if ctx.state == "ready":
+    if ctx.a.mode == "delivery" and ctx.state == "ready":
         moved = _promote_override(spec_path, ctx.ov_path)
         if moved:
-            run([PY, HERE / "gates.py", "--stage", "plan", "--page", page,
-                 "--spec", spec_path], 120)
-            ctx.phase("spec:promote", "executed",
-                      f"{moved} 项收敛值已写回 spec（原值→spec.baseline.json，plan 已重刷）", 0)
+            rc, out, secs = run([PY, HERE / "gates.py", "--stage", "plan", "--page", page,
+                                 "--spec", spec_path], 120)
+            if rc:
+                reason = out.strip().splitlines()[-1] if out.strip() else f"rc={rc}"
+                ctx.phase("spec:promote", "error", f"收敛值已写回 spec，plan 复核失败：{reason}", secs)
+                ctx.fix("plan", reason)
+                ctx.state = "error"
+            else:
+                ctx.phase("spec:promote", "executed",
+                          f"{moved} 项收敛值已写回 spec（原值→spec.baseline.json，plan 已重刷）", secs)
 
 
 def main() -> int:
@@ -1073,7 +1063,7 @@ def main() -> int:
     ap.add_argument("--width", type=int, default=None)
     ap.add_argument("--height", type=int, default=None)
     ap.add_argument("--adopt-assets", action="store_true",
-                    help="把历史素材按当前输入记为已核验（不重生成）；没有 _meta 记录的素材默认要求核验")
+                    help="采纳核验过的已有素材或变更后的手工素材，记录当前文件摘要；自动生成素材按原规则重建")
     ap.add_argument("--force", action="store_true", help="忽略复用，强制重建")
     ap.add_argument("--only", default=None,
                     help="只跑这些阶段（逗号分隔，按字母名匹配，见阶段表）；其余记为 skipped。"
@@ -1121,9 +1111,12 @@ def main() -> int:
         _stage_coverage(ctx)
     if ctx.want("delivery"):                   # 7) 统一裁决
         _stage_verdict(ctx)
+    if ctx.only and not ctx.want("delivery"):
+        if any(p.get("status") == "error" for p in ctx.phases):
+            ctx.state = "error"
+        elif any(f.get("blocking") for f in ctx.fixes):
+            ctx.state = "blocked"
     if not ctx.only:                           # 7b) 收敛值并回 spec
-        # 只在整跑时并：`--only` 半跑的 state 可能仍是初值 "ready"，那时并回会把
-        # override 的收敛值写进 spec.json —— spec.json 是用户的交付定义，半跑不许动。
         _stage_promote(ctx)
     return ctx.finish(ctx.state)
 
@@ -1145,7 +1138,8 @@ def _verdict_now(spec_path: Path, check_dir: Path, look_dir: Path, png_path: Pat
     renders = bool(
         png_md5 and pptx_md5 and look.get("png_md5") and look.get("pptx_md5")
         and png_md5.startswith(str(look.get("png_md5"))[:16])
-        and pptx_md5.startswith(str(look.get("pptx_md5"))[:16]))
+        and pptx_md5.startswith(str(look.get("pptx_md5"))[:16])
+        and (not look.get("dependency_key") or look.get("dependency_key") == rs.key_look(spec_path, out_path, png_path)))
 
     prd = rs.read_report(check_dir / "presence.json", rs.key_presence(spec_path, out_path))
     presence_ok = bool(prd["validity"] == "current" and prd["passed"])
@@ -1187,20 +1181,25 @@ def _promote_override(spec_path: Path, ov_path: Path) -> int:
     spec = _json(spec_path) or {}
     by_id = {e.get("id"): e for e in spec.get("elements") or []}
     moved = 0
-    for eid, patch in els.items():
+    moved_ids = []
+    for eid, patch in list(els.items()):
         el = by_id.get(eid)
         if not isinstance(patch, dict) or el is None:
             continue
         el.update(patch)
+        moved_ids.append(eid)
         moved += 1
     if not moved:
         return 0
     base = spec_path.with_name("spec.baseline.json")
     if not base.exists():
-        base.write_text(spec_path.read_text(encoding="utf-8"), encoding="utf-8")
-    spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
-    ov.pop("elements", None)
-    ov_path.write_text(json.dumps(ov, ensure_ascii=False, indent=1), encoding="utf-8")
+        _write_atomic(base, spec_path.read_text(encoding="utf-8"))
+    _write_atomic(spec_path, spec)
+    for eid in moved_ids:
+        els.pop(eid, None)
+    if not els:
+        ov.pop("elements", None)
+    _write_atomic(ov_path, ov)
     return moved
 
 
@@ -1239,6 +1238,9 @@ def _finish(page, check_dir, mode, state, phases, to_fix, renders, secs,
         if vp.exists():
             stale = check_dir / "verdict.stale.json"
             os.replace(vp, stale)
+    coverage = next((p["status"] for p in phases if p["name"] == "coverage"), "not_run")
+    if coverage == "skipped":
+        coverage = "not_run"
     doc = {
         "page": str(page), "mode": mode, "state": state,
         # 产物身份：`verdict.json` 里没有产物路径/md5，"这份结论是对哪个 pptx 出的"
@@ -1250,6 +1252,7 @@ def _finish(page, check_dir, mode, state, phases, to_fix, renders, secs,
         # 与 out_md5 一起回答两个不同的问题——「结论对吗」看 out_md5，「结论还属于这版输入吗」看这个。
         "inputs_md5": inputs_md5,
         "phases": phases,
+        "reference_review": {"coverage": coverage, "required": True},
         "renders": renders,
         "to_fix": to_fix,
         "secs": round(secs, 2),
@@ -1305,7 +1308,14 @@ def _finish(page, check_dir, mode, state, phases, to_fix, renders, secs,
                 print(f"交付判定 {dv} 的原因：")
                 for w in verdict["deliverable_why"]:
                     print(f"  · {w}")
-        print(vd.line(verdict))
+        summary = vd.line(verdict)
+        if mode == "delivery" and verdict.get("deliverable") == "ready":
+            summary += " · 原图文字和版式须目检"
+            if coverage == "unproven":
+                summary += " · 漏块未验证"
+        elif mode == "preview":
+            summary += " · 仅预览"
+        print(summary)
     # 退出码必须与交付结论一致：只看 state 的话，「缺标定 → rework」这种页面
     # state 仍是 ready、exit 0，下游拿退出码判成败的脚本会照样放行——等于把
     # 刚堵上的口子在另一个入口又开一次（stability 审计 2026-11-08 点名）。

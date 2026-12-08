@@ -66,27 +66,10 @@ CHECKER_VERSION = {
     "delivery": "2.36.4-delivery6",
 }
 
-VALIDITY = ("current", "stale", "missing", "invalid")
 OUTCOMES = ("pass", "fail", "error", "skipped")
 
-# assetcheck 的阈值默认值：键的唯一来源（改这里，旧素材报告自动 stale）。
-# cover_fail：判「主体被吃掉」的线；cover_tol：只报警的线（边缘淡了一点，肉眼看不出来）。
-# 两档的意义：0.955 那种差值判 FAIL，只会逼人放大裁框重抠，画面一个字都不变。
-# rectness_fail / carry_dist / carry_warn / carry_fail：2026-11-09 新增的「过覆盖」四个阈值。
-#   cover 是**单向**判据（只问该盖的主体盖住没有），整块不透明矩形贴上去也能 cover=1.00，
-#   于是"把原图连底色裁一块"必然通关。rectness 补反向那一半：真抠图的实心区不可能是矩形。
-#   但**rectness 单独不足以定性**：一块纯黑不透明方块同样 rectness=1.00，它并没有"携带底色"。
-#   所以判死要两个条件同时成立：实心区是矩形（rectness≥0.95）**且**矩形里确实装着原图底色
-#   （carry>12%）。后者才是"把背景搬进来"的定义。
-#   标定（8 页 34 个真实素材）：真抠图 rectness 0.206~0.836、carry 0.00~0.11，两条线都够不着；
-#   已知坏例 a_virus_l 0.998/27%、a_virus_r 0.995/31%、a_breast 1.000/16%、a_uterus 1.000/24%、
-#   a_shield 1.000/51% —— 全部命中；纯黑压纯白的合成方块 carry≈0，被 carry 那条线排除。
-#   carry_dist=25 是"算不算贴近原图底色"的颜色距离，carry_warn=25% 是只报警的线。
-#   carry 是等色判据，不是形状判据：等色半径 25 ≈ 每通道 14.4（偏 14 仍 1.0，偏 15 归 0）。
-#   渐变底上"离裁框四边中位色"只给 ±25，会把真实 100% 携带报成 47%——方向安全（仍 FAIL），
-#   但文案里的百分比会低估真实携带量。
-ASSETCHECK_DEFAULTS = {"cover_tol": 0.97, "cover_fail": 0.90, "core_dist": 70.0,
-                       "clear_dist": 6.0, "baked_warn": 0.002,
+# assetcheck 的阈值默认值。除 mask:"rect" 外，rectness 独立检查；baked/carry 仅适用于羽化/遮罩裁片。
+ASSETCHECK_DEFAULTS = {"clear_dist": 6.0, "baked_warn": 0.002,
                        "rectness_fail": 0.95, "carry_dist": 25.0, "carry_warn": 0.25,
                        "carry_fail": 0.12}
 
@@ -246,18 +229,22 @@ def src_fingerprint(*rel_paths: str) -> dict:
 # 判据主体所在文件（键里只放指纹，不放内容）
 CHECKER_SRC = {
     "presence": ("delivery/gates.py", "delivery/report_state.py"),
-    "editability": ("delivery/editability.py", "delivery/report_state.py"),
-    "assetcheck": ("assetcheck.py", "delivery/report_state.py"),
-    "look": ("look.py", "delivery/spec_lint.py", "delivery/report_state.py"),
+    "editability": ("delivery/editability.py", "look.py", "delivery/renderd.py",
+                    "python_child.py", "delivery/report_state.py"),
+    "assetcheck": ("assetcheck.py", "consts.py", "delivery/asset_guard.py",
+                   "delivery/gates.py", "delivery/report_state.py"),
+    "look": ("look.py", "delivery/renderd.py", "python_child.py",
+             "delivery/spec_lint.py", "delivery/report_state.py"),
     # plan 阶段的判据主体是 spec_lint（②同层字号 / 溢出闭式解 / 文字压图 / 出界）。
     # 不加这一项时的实测（2026-11-09）：改完 spec_lint 判据后跑 cycle，plan 直接 `reused`
     # 旧报告、判 ready 并出片；同一条 spec 单跑 `gates.py --stage plan` 却报 fail。
     # 也就是"判据改了，新判据一次都没执行"——和 key_look 当年缺指纹是同一个坑。
-    "plan": ("delivery/spec_lint.py", "delivery/gates.py", "delivery/report_state.py"),
+    "plan": ("delivery/spec_lint.py", "delivery/gates.py", "delivery/report_state.py",
+             "consts.py", "style.py"),
     # build 的判据是「构建器本身」：build.py 决定怎么画，style.py/consts.py 决定画的尺寸与颜色。
     # 2026-11-10 前的实测缺口：构建器改了，spec 一字未动 → key_build 不变 → cycle 判 reused，
     # 盘上留着上一版构建器产出的 pptx，新代码一次都没跑（与 key_look 当年缺指纹同一个坑）。
-    "build": ("build.py", "style.py", "consts.py", "specmerge.py"),
+    "build": ("build.py", "charts.py", "style.py", "consts.py", "specmerge.py"),
 }
 
 
@@ -278,22 +265,13 @@ def merged_view(spec_path):
 
 
 def _resolve_src(spec_dir: Path, src: str | None) -> Path | None:
-    if not src:
-        return None
-    p = Path(src)
-    if p.is_absolute():
-        return p if p.exists() else None
-    for base in (spec_dir, spec_dir.parent):
-        c = base / src
-        if c.exists():
-            return c
-    return None
+    import specmerge
+    return specmerge.resolve_asset_src(src, spec_dir)
 
 
 def _production(spec_path) -> dict:
     view = merged_view(spec_path)
     return {sec: view.get(sec) or [] for sec in ("containers", "assets", "elements")} | {
-        "background": view.get("background") or {},
         "canvas": view.get("canvas") or {},
     }
 
@@ -304,6 +282,9 @@ def key_plan(spec_path, inv_doc: dict | None) -> str:
     # 判据身份必须进键：plan 的结论来自 spec_lint，判据一改旧报告就得 stale。
     # 不写这行的话，"改判据 → cycle reused → 判 ready" 会静默发生（2026-11-09 实测）。
     deps["checks"] = src_fingerprint(*CHECKER_SRC["plan"])
+    spec_dir = Path(spec_path).resolve().parent
+    deps["asset_files"] = [file_digest(_resolve_src(spec_dir, el.get("src")) or "")
+                           for el in deps["production"]["assets"]]
     return dependency_key("plan", deps)
 
 
@@ -328,13 +309,13 @@ def assets_payload(spec_path) -> dict:
     # 2026-11-09：这里原来还有 "reference_md5"。删掉的理由不是"少算一次哈希"，
     # 而是它把"本报告依赖参考图"这句话写进了**复用键**——改一张参考图就会让素材报告
     # 失效重跑，代码里也继续暗示资产闸该看参考图。资产闸只判素材自身。
-    return {"assets": assets,
+    return {"assets": assets, "canvas": view.get("canvas") or {},
             "neighbours": neighbours}
 
 
 def key_assets(spec_path, config: dict | None = None) -> str:
     # 检查配置进键：改阈值只让素材报告失效，不动别的报告。
-    # checks：判据源码指纹（assetcheck.py 的 cover/baked/UNCOVERED 判据改了，旧报告必须失效）。
+    # checks：素材判据源码变化时，旧报告必须失效。
     deps = dict(assets_payload(spec_path))
     deps["checks"] = src_fingerprint(*CHECKER_SRC["assetcheck"])
     return dependency_key("assets", deps,
@@ -364,7 +345,7 @@ def page_inputs_digest(page_dir, spec_path) -> str:
     所以 cycle 收尾时把这份摘要写进 cycle.json，deck 合并前重算一遍比对。
 
     纳入：参考图内容、最终 spec+override 合并视图（含文字、坐标、样式、配色）、
-          素材文件内容、画布、本页用到的项目规范（visual.json / deck.json）。
+          素材文件内容、画布、本页用到的项目规范（visual.json；deck.json 已刻意解耦以免 roles --sync 误失效）。
     不纳入：时间戳、报告本身、inventory 的人工签字（不影响出稿）。
     """
     sd = Path(spec_path).resolve().parent
@@ -373,7 +354,7 @@ def page_inputs_digest(page_dir, spec_path) -> str:
                "src_md5": file_digest(_resolve_src(sd, el.get("src")) or "")}
               for el in view.get("assets") or []]
     norms = {}
-    for name in ("visual.json", "deck.json"):
+    for name in ("visual.json",):
         for cand in (sd / name, sd.parent / name):
             if cand.exists():
                 norms[f"{cand.parent.name}/{name}"] = file_digest(cand)
@@ -464,9 +445,14 @@ def key_editability(spec_path, out_path, width: int, height: int) -> str:
     from consts import drawn_as_text
     els = [{"id": e.get("id"), "bbox": e.get("bbox"), "text": e.get("text")}
            for e in view.get("elements") or [] if drawn_as_text(e)]
+    ctrs = [{"id": c.get("id"), "type": c.get("type"), "kind": c.get("kind"),
+             "render_mode": c.get("render_mode")}
+            for c in view.get("containers") or []
+            if str(c.get("type") or "") in ("table", "chart") and not c.get("skip")]
     return dependency_key("editability", {"text_fp": text_fingerprint(out_path),
                                           "pics_fp": pics_fingerprint(out_path),
-                                          "elements": els, "render_size": [int(width), int(height)],
+                                          "elements": els, "containers": ctrs,
+                                          "render_size": [int(width), int(height)],
                                           "checks": src_fingerprint(*CHECKER_SRC["editability"])})
 
 
@@ -483,9 +469,10 @@ def asset_gen_key(spec_path, el: dict) -> str:
     （素材**质量检查**的依赖仍不含参考图，见 assets_payload：资产闸只判素材自身。）
     """
     sd = Path(spec_path).resolve().parent
-    params = {k: v for k, v in el.items() if k not in ("src", "id", "name")}
+    params = {k: v for k, v in el.items() if k not in ("src", "id", "name", "z_index", "review", "occluded_edges", "locked_reason", "approx_of", "reviewed_on_bg")}
     gen = "cutout" if str(el.get("mask") or "cutout") == "cutout" else "fastcut"
     return dependency_key("asset-gen", {
         "reference_md5": file_digest(sd / "reference.png"),
         "bbox": el.get("bbox"), "params": params, "generator": gen,
+        "generator_fp": src_fingerprint(f"{gen}.py"),
     })

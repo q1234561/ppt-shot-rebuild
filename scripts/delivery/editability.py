@@ -47,7 +47,7 @@ import report_state as rs
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
-import cycle  # noqa: E402
+from look import render  # noqa: E402
 
 MIN_CHANGED = 3        # 该块区域里至少这么多像素变化才算"真的动过"
 BUMP_PT = 1.0
@@ -127,25 +127,37 @@ def static_check(spec, spec_path: Path, src: Path, W: int, H: int, json_out) -> 
     """读成品 pptx 判断「文字还是不是文字」。不渲染。"""
     prs = Presentation(str(src))
     by_name = {}
+    groups_by_name = {}
     for slide in prs.slides:
+        for top_sh in slide.shapes:
+            if top_sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+                groups_by_name[shape_id(top_sh)] = top_sh
         for sh in _iter_shapes(slide.shapes):
-            # 索引键走 shape_id：spec 起了自定义 name 之后 name 不再等于 id，
-            # 直接拿 sh.name 建索引会让每个改了名的文字块都报"成品里没有同名形状"。
             by_name[shape_id(sh)] = sh
 
     sw = float(prs.slide_width or 0)
     shh = float(prs.slide_height or 0)
     full_pic = None
-    for sh in by_name.values():
-        if is_picture(sh) and sw and shh:
-            if (float(sh.width) * float(sh.height)) / (sw * shh) >= 0.85:
-                full_pic = shape_id(sh)
-                break
+    mosaic_frac = 0.0
+    if sw and shh:
+        grid = np.zeros((100, 100), dtype=np.uint8)
+        pic_count = 0
+        for sh in by_name.values():
+            if is_picture(sh):
+                pic_count += 1
+                if (float(sh.width) * float(sh.height)) / (sw * shh) >= 0.85:
+                    full_pic = shape_id(sh)
+                gx0 = max(0, min(100, int(round(float(sh.left) / sw * 100))))
+                gy0 = max(0, min(100, int(round(float(sh.top) / shh * 100))))
+                gx1 = max(0, min(100, int(round((float(sh.left) + float(sh.width)) / sw * 100))))
+                gy1 = max(0, min(100, int(round((float(sh.top) + float(sh.height)) / shh * 100))))
+                if gx1 > gx0 and gy1 > gy0:
+                    grid[gy0:gy1, gx0:gx1] = 1
+        if pic_count >= 2:
+            mosaic_frac = float(grid.mean())
 
     rows, n_fail, n_runs = [], 0, 0
     for e in spec.get("elements") or []:
-        # 判据用 drawn_as_text（= elements 段全集）：build 对这一段无条件 add_text，
-        # 所以每一块都得在这里证明"它是真文本、没被贴图化"（P2-2 口径统一）。
         if not drawn_as_text(e) or e.get("skip") is True:
             continue
         sh = by_name.get(e["id"])
@@ -168,9 +180,53 @@ def static_check(spec, spec_path: Path, src: Path, W: int, H: int, json_out) -> 
         n_fail += 0 if ok else 1
         rows.append((e["id"], ok, why, str(e.get("text", ""))[:14]))
 
-    if full_pic and not n_fail:
-        n_fail = 1
+    # 原生表格 / 图表也必须为可编辑原生对象（防贴图化）
+    for c in spec.get("containers") or []:
+        ctype = str(c.get("type") or "")
+        if ctype not in ("table", "chart") or c.get("skip") is True:
+            continue
+        cid = c["id"]
+        why = ""
+        if ctype == "table":
+            sh = by_name.get(cid)
+            if sh is None:
+                why = "成品里没有同名表格"
+            elif is_picture(sh):
+                why = "表格被贴图化"
+            elif not getattr(sh, "has_table", False):
+                why = "不是原生表格"
+            label = "[table]"
+        elif ctype == "chart":
+            rm = str(c.get("render_mode") or "native").lower()
+            if rm == "vector":
+                grp = groups_by_name.get(cid)
+                if grp is None:
+                    why = "成品里没有同名矢量图表编组"
+                else:
+                    kids = list(_iter_shapes(grp.shapes))
+                    if not kids:
+                        why = "矢量图表编组为空"
+                    elif any(is_picture(k) for k in kids):
+                        why = "矢量图表编组内含位图"
+            else:
+                sh = by_name.get(cid)
+                if sh is None:
+                    why = "成品里没有同名图表"
+                elif is_picture(sh):
+                    why = "图表被贴图化"
+                elif not getattr(sh, "has_chart", False):
+                    why = "不是原生图表"
+            label = f"[chart:{c.get('kind', '')}]"
+        ok = not why
+        n_fail += 0 if ok else 1
+        rows.append((cid, ok, why, label))
+
+    if full_pic:
+        n_fail += 1
         rows.append((full_pic, False, "这张图覆盖 ≥85% 画布（整页贴图）", ""))
+    elif mosaic_frac >= 0.85:
+        n_fail += 1
+        rows.append(("__mosaic__", False, f"多图并集覆盖画布 {mosaic_frac:.0%}（疑似分块拼贴整页）", ""))
 
     print("（静态读成品，不渲染）")
     print(f"{'id':11s} {'结果':4s}  内容")
@@ -234,11 +290,10 @@ def main() -> int:
     if n_runs == 0:
         raise SystemExit("REFUSED: 成品 pptx 里没有可改字号的 run —— 这份文件里没有真文本")
 
-    cycle.ensure_daemon(spec_path.parent / "_check" / "renderd.log")
     base_png = spec_path.parent / "look" / "_edit_base.png"
     bump_png = spec_path.parent / "look" / "_edit_bump.png"
-    cycle.render(str(src.resolve()), str(base_png.resolve()), W, H)
-    cycle.render(str(bump.resolve()), str(bump_png.resolve()), W, H)
+    render(src, base_png, W, H)
+    render(bump, bump_png, W, H)
 
     arr = np.asarray(Image.open(base_png).convert("RGB")).astype(int)
     b = np.asarray(Image.open(bump_png).convert("RGB")).astype(int)

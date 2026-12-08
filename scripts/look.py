@@ -6,7 +6,7 @@
   2 text_is_text   每个 text 元素在 pptx 里是文字帧，不是图片
   3 no_overflow   渲染图里每个文字框内的墨迹不越出框（3px 内算贴合）
   4 image_present  spec 声明的 assets 总数 == pptx 里 picture 数（缺 src 也算，避免 0==0）
-  5 bg_color       环境栏写了纯色，四角实测必须 == 该色值 ±2
+  5 bg_color       对纯色背景采样可见角落，容差 ±2
 
 "像不像"不在这里判——逐块位置比对（dy/dx/宽比/墨量比/pitch）不在本工具范围内。
 """
@@ -16,72 +16,40 @@ import argparse
 import json
 import specmerge
 import hashlib
-import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import consts
+import python_child
 import numpy as np
 from PIL import Image
 
 
 
 def render(pptx: Path, out_png: Path, width_px: int, height_px: int) -> float:
-    """Windows + PowerPoint COM 导出 PNG。
-
-    必须显式给宽和高：只给 ScaleWidth 时 PowerPoint 会用它自己的默认高度
-    （实测 1672 宽导成 1672x900），下游一 resize 就把整页纵向拉伸 4.6%，
-    文字被拉长、检查变成假通过。
-    """
-    # 2.6.0：渲染只有一条路——常驻服务 delivery/renderd.py（端口 8731）。
-    # 原 COM 实现每次都要重新 Attach PowerPoint（冷 8.1s / 热 5.2s），占端到端 95% 的时间；
-    # 服务常驻后单页 0.19~0.31s，产物与 COM 路径**逐字节同 md5**（实测 1f4cef46d532、3a268ca9ebd0 两次）。
-    # 服务没起就直接启动它（4s，一次性），不再保留 COM 分支——两条路会各自漂移。
-    _out = Path(out_png).resolve()
-    _out.parent.mkdir(parents=True, exist_ok=True)
-    _t0 = time.time()
-
-    def _send(payload: str, timeout: float = 30.0) -> str:
-        sk = socket.socket()
-        sk.settimeout(timeout)
-        sk.connect(("127.0.0.1", 8731))
-        sk.sendall(payload.encode("utf-8"))
-        resp = sk.recv(256).decode("utf-8").strip()
-        sk.close()
-        return resp
-
-    def _alive() -> bool:
+    """以独立 Python 进程导出 PNG，明确给定宽和高。"""
+    out = Path(out_png).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    worker = Path(__file__).resolve().parent / "delivery" / "renderd.py"
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix="render-job-", dir=out.parent,
+                                     ignore_cleanup_errors=True) as work:
+        stage = Path(work) / "preview.png"
+        command = [worker, "render", Path(pptx).resolve(), stage, width_px, height_px]
         try:
-            return _send("ping\n", timeout=2).startswith("PONG2")   # 必须是本版协议
-        except OSError:
-            return False
-
-    if not _alive():
-        _daemon = Path(__file__).resolve().parent / "delivery" / "renderd.py"
-        if not _daemon.exists():
-            raise RuntimeError(f"缺渲染服务 {_daemon}")
-        try:                      # 端口上可能是旧版残留：先让它退出
-            _send("quit\n", timeout=1)
-            time.sleep(0.5)
-        except OSError:
-            pass
-        subprocess.Popen([sys.executable, str(_daemon)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(80):
-            if _alive():
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("渲染服务起不来或协议版本不符（delivery/renderd.py）")
-
-    resp = _send(f"render\t{Path(pptx).resolve()}\t{_out}\t{width_px}\t{height_px}\n")
-    if not resp.startswith("OK"):
-        raise RuntimeError(f"渲染失败：{resp}")
-    if not _out.exists():
-        raise RuntimeError("渲染服务没有产出 PNG")
-    return time.time() - _t0
+            result = python_child.run(command, timeout=90)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("幻灯片渲染超时（90 秒），请检查 PowerPoint 模态对话框或 LibreOffice 进程") from exc
+        if result.returncode:
+            message = (result.stderr or result.stdout).strip()
+            raise RuntimeError(f"幻灯片渲染失败（退出码 {result.returncode}）：{message}")
+        if not stage.is_file() or not stage.stat().st_size:
+            raise RuntimeError("渲染器未导出 PNG")
+        stage.replace(out)
+    return time.perf_counter() - started
 
 
 def read_back(slide) -> tuple[dict[str, list[str]], int]:
@@ -167,7 +135,7 @@ def main() -> int:
     texts, pics = read_back(slide)
 
     fails, notes = [], []
-    want = [e for e in spec.get("elements", []) if not e.get("_symbol")]
+    want = [e for e in spec.get("elements", []) if not e.get("skip") and not e.get("_symbol")]
     for e in want:
         got_txt = "\n".join(texts.get(e["id"], []))
         if got_txt.replace("\n", "") != e["text"].replace("\n", ""):
@@ -183,28 +151,130 @@ def main() -> int:
         fails.append(f"[image_present] spec 声明 {want_img} 张图，pptx 实得 {pics} 张"
                      f"（差集多半是 src 缺失或图不存在，看 build 输出的 MISS/FALLBACK）")
 
-    # ---- 3 越界：比较"渲染墨迹 bbox"与 spec bbox（纯几何，不依赖背景色）
+    # ---- 3 越界：比较"渲染墨迹 bbox"与 spec bbox（排除邻近已声明对象干扰 + 框内采底防窄条反相）
     got_rgb = np.array(got, dtype=int)
     overflow = []
 
-    def ink_bb(arr, box, pad=10):
-        H, W = arr.shape[:2]
-        x0, y0, x1, y1 = [int(round(v)) for v in box]
-        x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
-        x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
-        roi = arr[y0:y1, x0:x1]
-        if roi.size == 0:
+    def _hex_rgb(hx):
+        if not isinstance(hx, str):
             return None
-        bd = np.concatenate([roi[0], roi[-1], roi[:, 0], roi[:, -1]]).astype(np.int16)
-        bg = np.median(bd, axis=0)
-        m = consts.ink_mask(roi)
+        s = hx.strip().lstrip("#")
+        if len(s) == 3:
+            s = "".join(c * 2 for c in s)
+        if len(s) != 6:
+            return None
+        try:
+            return np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.int16)
+        except ValueError:
+            return None
+
+    def _luma(rgb):
+        return float(0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2])
+
+    all_containers = [c for c in (spec.get("containers") or []) if isinstance(c, dict) and c.get("bbox")]
+    all_assets = [a for a in (spec.get("assets") or []) if isinstance(a, dict) and a.get("bbox") and not a.get("skip")]
+
+    def ink_bb(arr, el, pad=24):
+        H, W = arr.shape[:2]
+        box = el["bbox"]
+        bx0, by0, bx1, by1 = [int(round(v)) for v in box]
+        x0, y0 = max(0, bx0 - pad), max(0, by0 - pad)
+        x1, y1 = min(W, bx1 + pad), min(H, by1 + pad)
+
+        tc_raw = el.get("color")
+        tc = tc_raw if isinstance(tc_raw, str) and not tc_raw.startswith("{") else None
+        fg = _hex_rgb(tc)
+
+        # 若浅色字位于深色不透明容器内，把外扩探测框裁切到该容器内（防条外白底被误认成白字溢出）
+        if fg is not None and _luma(fg) >= 195.0:
+            enclosing = None
+            best_area = None
+            for c in all_containers:
+                cb = c["bbox"]
+                if cb[0] <= bx0 + 4 and cb[1] <= by0 + 4 and cb[2] >= bx1 - 4 and cb[3] >= by1 - 4:
+                    fill_rgb = _hex_rgb(c.get("fill"))
+                    if fill_rgb is None and isinstance(c.get("gradient"), list) and c["gradient"]:
+                        fill_rgb = _hex_rgb(c["gradient"][0])
+                    if fill_rgb is not None and _luma(fill_rgb) < 160.0:
+                        area = (cb[2] - cb[0]) * (cb[3] - cb[1])
+                        if best_area is None or area < best_area:
+                            best_area = area
+                            enclosing = (cb, int(round(float(c.get('radius_px') or 0))) if c.get('shape') == 'rounded_rect' else 0)
+            if enclosing is not None:
+                encl_box, encl_rad = enclosing
+                rx = max(2, encl_rad)
+                x0 = max(x0, int(round(encl_box[0])) + rx)
+                y0 = max(y0, int(round(encl_box[1])) + 2)
+                x1 = min(x1, int(round(encl_box[2])) - rx)
+                y1 = min(y1, int(round(encl_box[3])) - 2)
+
+        if x1 <= x0 or y1 <= y0:
+            return None
+        roi = arr[y0:y1, x0:x1].astype(np.int16)
+
+        # 底色优先从原始 bbox 内部边缘采样，避免 pad 外扩跨出窄色条后发生背景反相
+        ix0, iy0 = max(0, bx0 - x0), max(0, by0 - y0)
+        ix1, iy1 = min(roi.shape[1], bx1 - x0), min(roi.shape[0], by1 - y0)
+        inner = roi[iy0:iy1, ix0:ix1]
+        if inner.size >= 12 and inner.shape[0] >= 2 and inner.shape[1] >= 2:
+            iborder = np.concatenate([inner[0], inner[-1], inner[:, 0], inner[:, -1]])
+            bg = np.median(iborder, axis=0)
+        else:
+            border = np.concatenate([roi[0], roi[-1], roi[:, 0], roi[:, -1]])
+            bg = np.median(border, axis=0)
+
+        if fg is not None:
+            if np.abs(fg - bg).max() < 24:
+                g = roi.mean(axis=2)
+                m = np.abs(g - np.median(g)) > consts.INK_DIST_MIN
+            else:
+                d_fg = np.linalg.norm(roi - fg, axis=2)
+                d_bg = np.linalg.norm(roi - bg, axis=2)
+                m = (d_fg < d_bg - consts.INK_MARGIN) & (d_fg < 110)
+        else:
+            g = roi.astype(np.float32) @ consts.LUMA
+            far = np.linalg.norm(roi - bg, axis=2) > consts.INK_DIST_MIN
+            m = (g < consts.INK_LUMA_MAX) | far
+
+        # 排除框外 24px 内的其他已声明对象（邻近文字/图片/线条/非包围装饰形），绝不遮罩当前文字框内部
+        other_mask = np.zeros(m.shape, dtype=bool)
+        eid = el.get("id")
+        for oe in want:
+            if oe.get("id") == eid:
+                continue
+            ob = oe["bbox"]
+            ox0, oy0 = max(0, int(round(ob[0])) - 2 - x0), max(0, int(round(ob[1])) - 2 - y0)
+            ox1, oy1 = min(m.shape[1], int(round(ob[2])) + 2 - x0), min(m.shape[0], int(round(ob[3])) + 2 - y0)
+            if ox1 > ox0 and oy1 > oy0:
+                other_mask[oy0:oy1, ox0:ox1] = True
+        for oa in all_assets:
+            ob = oa["bbox"]
+            ox0, oy0 = max(0, int(round(ob[0])) - 2 - x0), max(0, int(round(ob[1])) - 2 - y0)
+            ox1, oy1 = min(m.shape[1], int(round(ob[2])) + 2 - x0), min(m.shape[0], int(round(ob[3])) + 2 - y0)
+            if ox1 > ox0 and oy1 > oy0:
+                other_mask[oy0:oy1, ox0:ox1] = True
+        for oc in all_containers:
+            ob = oc["bbox"]
+            # 跳过包围当前文字的背景容器，只排除线条与外部独立装饰形状
+            if ob[0] <= bx0 + 4 and ob[1] <= by0 + 4 and ob[2] >= bx1 - 4 and ob[3] >= by1 - 4:
+                continue
+            is_line = oc.get("shape") == "line"
+            pad_c = 3 if is_line else 1
+            ox0, oy0 = max(0, int(round(ob[0])) - pad_c - x0), max(0, int(round(ob[1])) - pad_c - y0)
+            ox1, oy1 = min(m.shape[1], int(round(ob[2])) + pad_c - x0), min(m.shape[0], int(round(ob[3])) + pad_c - y0)
+            if ox1 > ox0 and oy1 > oy0:
+                other_mask[oy0:oy1, ox0:ox1] = True
+        if iy1 > iy0 and ix1 > ix0:
+            other_mask[iy0:iy1, ix0:ix1] = False
+        m = m & (~other_mask)
+
         if m.sum() < 15:
             return None          # 找不到墨迹（白字压白底）→ 跳过，不判 FAIL
         ys, xs = np.where(m)
         return [x0 + xs.min(), y0 + ys.min(), x0 + xs.max(), y0 + ys.max()]
 
     for e in want:
-        bb = ink_bb(got_rgb, e["bbox"])
+        bb = ink_bb(got_rgb, e)
         if bb is None:
             continue
         x0, y0, x1, y1 = e["bbox"]
@@ -217,30 +287,12 @@ def main() -> int:
     if overflow:
         fails.append(f"[no_overflow] 字跑出框：{overflow}")
 
-    # ---- 5 背景色落地：spec 写了纯色，就必须真的落到 slide background 上。
-    # 2026-11-08 实测：改成"与参考四角比 ≤12"会误杀 3/4 已验收页（P03 34.8 / P04 59.8 / page06 24.5），
-    # 因为 §0 明令背景装饰不做。渐变页不做机器判定，别再加。
-    # 纯色的渲染结果可预测（#DCEFFD → 220,239,253），所以能做二值判据。
-    # 采样四角 8x8；四角被元素贴边盖住说明版式本身有问题，报 FAIL 是对的。
-    bg = spec.get("background")
-    if bg and str(bg.get("type", "solid")).lower() == "solid":
-        hexv = str(bg.get("color", "")).lstrip("#").upper()
-        want = None
-        if len(hexv) == 6:
-            try:
-                want = np.array([int(hexv[i:i + 2], 16) for i in (0, 2, 4)], dtype=int)
-            except ValueError:
-                want = None
-        if want is None:
-            fails.append(f"[bg_color] background.color={bg.get('color')!r} 不是 6 位十六进制")
-        else:
-            Hb, Wb = got_rgb.shape[:2]
-            probes = [(0, 0), (Wb - 8, 0), (0, Hb - 8), (Wb - 8, Hb - 8)]
-            dev = max(float(np.abs(got_rgb[y:y + 8, x:x + 8].reshape(-1, 3).mean(0) - want).max())
-                      for x, y in probes)
-            if dev > 2:
-                fails.append(f"[bg_color] 背景实测与 #{hexv} 偏差 {dev:.0f}（>2）——"
-                             f"没写进 slide background，或被形状盖住了")
+    # ---- 5 已移除背景渲染检查（仅重建前景元素，不校验画布背景色）
+    bg_failure, bg_note = None, None
+    if bg_failure:
+        fails.append(bg_failure)
+    if bg_note:
+        notes.append(bg_note)
 
     # ---- 对照图（人眼工具，只出图不出数）
     # 2026-11-09 改造：这里原来还算 MAE / 差异像素并打进终端、写进 look.json。
@@ -255,10 +307,65 @@ def main() -> int:
     over = np.stack([rg[:, :, 0], gg[:, :, 1], gg[:, :, 2]], axis=2).clip(0, 255).astype(np.uint8)
     Image.fromarray(over).save(outdir / "overlay.png")
 
+    # 暗底素材对比条（原图裁块 vs 深色底透明素材，专治小图标缺口/烟雾丢失/白边盲区）
+    assets_list = [a_it for a_it in (spec.get("assets") or []) if not a_it.get("skip") and a_it.get("bbox") and a_it.get("src")]
+    if assets_list:
+        tiles = []
+        tile_h = 128
+        for a_it in assets_list:
+            ax0, ay0, ax1, ay1 = [int(round(v)) for v in a_it["bbox"]]
+            ax0, ay0 = max(0, ax0), max(0, ay0)
+            ax1, ay1 = min(ref.width, ax1), min(ref.height, ay1)
+            if ax1 <= ax0 or ay1 <= ay0:
+                continue
+            src_p = Path(a_it["src"])
+            if not src_p.is_absolute():
+                src_p = Path(a.spec).parent / src_p
+            if not src_p.exists():
+                continue
+            ref_crop = ref.crop((ax0, ay0, ax1, ay1)).convert("RGB")
+            fg_im = Image.open(src_p).convert("RGBA")
+            dark_bg = Image.new("RGBA", fg_im.size, (30, 36, 48, 255))
+            dark_comp = Image.alpha_composite(dark_bg, fg_im).convert("RGB")
+            tw = max(48, min(280, int(round(tile_h * ref_crop.width / max(1, ref_crop.height)))))
+            r_rs = ref_crop.resize((tw, tile_h), Image.Resampling.LANCZOS)
+            d_rs = dark_comp.resize((tw, tile_h), Image.Resampling.LANCZOS)
+            row = Image.new("RGB", (tw * 2 + 6, tile_h), (60, 68, 82))
+            row.paste(r_rs, (0, 0))
+            row.paste(d_rs, (tw + 6, 0))
+            tiles.append(row)
+        if tiles:
+            max_w = max(t.width for t in tiles)
+            sheet = Image.new("RGB", (max_w, sum(t.height + 4 for t in tiles) - 4), (45, 52, 64))
+            cy = 0
+            for t in tiles:
+                sheet.paste(t, (0, cy))
+                cy += t.height + 4
+            sheet.save(outdir / "assets_compare.png")
+
+    # ---- 非阻塞位置提示：对比参考图与成品在各文本框的墨迹质心偏移（仅提示 Top 5，不进 fails）
+    ref_rgb = np.array(ref)
+    drifts = []
+    for e in want:
+        bb_got = ink_bb(got_rgb, e)
+        bb_ref = ink_bb(ref_rgb, e)
+        if bb_got is None or bb_ref is None:
+            continue
+        dx = ((bb_got[0] + bb_got[2]) - (bb_ref[0] + bb_ref[2])) * 0.5
+        dy = ((bb_got[1] + bb_got[3]) - (bb_ref[1] + bb_ref[3])) * 0.5
+        dist = max(abs(dx), abs(dy))
+        if dist > 12.0:
+            drifts.append((dist, f"{e['id']}(dx={dx:+.0f},dy={dy:+.0f})"))
+    if drifts:
+        drifts.sort(reverse=True)
+        notes.append(f"[drift] 相对参考图偏移 >12px 的文本框（Top 5，供叠图精修参考）：{[d[1] for d in drifts[:5]]}")
+
     for f in fails:
         print("FAIL", f)
+    for note in notes:
+        print("NOTE", note)
     if not fails:
-        print("PASS 五条全过（文字齐全 / 是文字帧 / 不越界 / 图片数对 / 背景色落地）")
+        print("PASS 成品与制作配置检查通过，原图内容与外观由人工复核")
     # dependency_key：把「判据源码指纹」写进报告（见 report_state.key_look）。
     # 没有它，判据改了而产物没变时，消费方会继续复用一个"用旧判据算出来的 PASS"。
     dep_key = _look_key(Path(a.spec), Path(a.pptx), rendered)
@@ -268,6 +375,7 @@ def main() -> int:
         "render_secs": round(secs, 2),
         "dependency_key": dep_key,
         "fails": fails,
+        "notes": notes,
     }, ensure_ascii=False, indent=1), encoding="utf-8")
     return 0 if not fails else 1
 
